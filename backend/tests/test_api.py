@@ -1,0 +1,136 @@
+"""End-to-end API test against a throwaway Postgres DB (clearframe_test).
+
+Skipped automatically if the test database is unreachable.
+"""
+
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+TEST_DB = os.environ.get("TEST_DATABASE_URL", "postgresql+psycopg://localhost:5433/clearframe_test")
+
+
+@pytest.fixture(scope="module")
+def client(tmp_path_factory):
+    storage = tmp_path_factory.mktemp("storage")
+    os.environ.update(DATABASE_URL=TEST_DB, GEMINI_API_KEY="", STORAGE_DIR=str(storage), MONTHLY_CREDIT_LIMIT="10")
+
+    from sqlalchemy import create_engine, text
+
+    try:
+        with create_engine(TEST_DB).connect() as c:
+            c.execute(text("select 1"))
+    except Exception as exc:
+        pytest.skip(f"test database unavailable: {exc}")
+
+    from app.config import get_settings
+
+    get_settings.cache_clear()
+    from app import models  # noqa: F401
+    from app.db import Base, _session_factory, get_engine
+
+    get_engine.cache_clear()
+    _session_factory.cache_clear()
+    Base.metadata.drop_all(get_engine())
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    with TestClient(app) as c:
+        yield c
+
+
+@pytest.fixture(scope="module")
+def sample(tmp_path_factory) -> Path:
+    out = tmp_path_factory.mktemp("media") / "clip.mp4"
+    subprocess.run([sys.executable, "-m", "tests.make_sample", str(out), "--width", "640", "--height", "360", "--seconds", "3"],
+                   check=True, cwd=Path(__file__).parent.parent)  # fmt: skip
+    return out
+
+
+def wait_for(client, pid, pred, timeout=120):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        p = client.get(f"/api/projects/{pid}").json()
+        if pred(p):
+            return p
+        time.sleep(0.3)
+    raise AssertionError(f"timed out; last state: {p['status']} {p.get('error')}")
+
+
+def test_full_flow(client, sample):
+    # rights checkbox is enforced
+    with sample.open("rb") as fh:
+        r = client.post("/api/projects", files={"file": ("clip.mp4", fh, "video/mp4")})
+    assert r.status_code == 400
+
+    with sample.open("rb") as fh:
+        r = client.post("/api/projects", files={"file": ("clip.mp4", fh, "video/mp4")}, data={"rights_confirmed": "true"})
+    assert r.status_code == 201, r.text
+    pid = r.json()["id"]
+
+    p = wait_for(client, pid, lambda p: p["status"] in ("ready", "needs_review", "failed"))
+    assert p["status"] == "ready", p
+    assert p["detection"]["position"] == "Bottom-right"
+    assert client.get(f"/api/projects/{pid}/thumbnail").status_code == 200
+    assert client.get(f"/api/projects/{pid}/filmstrip/0").status_code == 200
+    assert client.get(f"/api/projects/{pid}/mask").status_code == 200
+
+    # settings + estimate
+    p = client.patch(f"/api/projects/{pid}/settings", json={"model": "fast", "mask_padding": 4}).json()
+    assert p["settings"]["model"] == "fast" and p["estimate"]["credits"] == 0.05
+
+    # preview
+    client.post(f"/api/projects/{pid}/preview", json={"start": 0})
+    p = wait_for(client, pid, lambda p: p["preview_status"] in ("done", "failed"))
+    assert p["preview_status"] == "done", p["preview_error"]
+    assert client.get(f"/api/projects/{pid}/preview.mp4").status_code == 200
+
+    # full clean, charges credits
+    r = client.post(f"/api/projects/{pid}/process")
+    assert r.status_code == 200, r.text
+    p = wait_for(client, pid, lambda p: p["status"] in ("done", "failed"))
+    assert p["status"] == "done", p["error"]
+    assert p["frames_cleaned"] == 72 and p["quality_score"] > 50
+    acct = client.get("/api/account").json()
+    assert acct["credits_used"] == 0.05
+
+    r = client.get(f"/api/projects/{pid}/output?download=true")
+    assert r.status_code == 200 and "clip_clean.mp4" in r.headers["content-disposition"]
+
+    # flag frames: free studio re-run
+    client.post(f"/api/projects/{pid}/flag", json={"start": 1.0, "end": 1.5})
+    p = wait_for(client, pid, lambda p: p["status"] in ("done", "failed"))
+    assert p["status"] == "done" and p["flagged_ranges"] == [[24, 36]]
+    assert client.get("/api/account").json()["credits_used"] == 0.05
+
+    # manual mask replaces detection
+    import cv2
+    import numpy as np
+
+    m = np.zeros((360, 640), np.uint8)
+    m[300:340, 500:620] = 255
+    ok, png = cv2.imencode(".png", m)
+    p = client.put(f"/api/projects/{pid}/mask", files={"file": ("mask.png", png.tobytes(), "image/png")}).json()
+    assert p["detection"]["source"] == "manual" and p["detection"]["bbox"] == [500, 300, 120, 40]
+
+    assert client.delete(f"/api/projects/{pid}").status_code == 204
+    assert client.get(f"/api/projects/{pid}").status_code == 404
+
+
+def test_insufficient_credits(client, sample):
+    with sample.open("rb") as fh:
+        pid = client.post("/api/projects", files={"file": ("c.mp4", fh, "video/mp4")}, data={"rights_confirmed": "true"}).json()["id"]
+    wait_for(client, pid, lambda p: p["status"] in ("ready", "needs_review"))
+    from app.config import get_settings
+
+    get_settings().monthly_credit_limit = 0.01
+    try:
+        r = client.post(f"/api/projects/{pid}/process")
+        assert r.status_code == 402
+    finally:
+        get_settings().monthly_credit_limit = 10
