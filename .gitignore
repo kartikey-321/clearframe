@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# Env / secrets
+.env
+*.env.local
+
+# Media storage
+backend/storage/
+
+# Node
+node_modules/
+dist/
+*.log
+
+# OS / editors
+.DS_Store
+.vscode/
+.idea/
