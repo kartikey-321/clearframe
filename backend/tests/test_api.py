@@ -98,6 +98,8 @@ def test_full_flow(client, sample):
     assert p["frames_cleaned"] == 72 and p["quality_score"] > 50
     acct = client.get("/api/account").json()
     assert acct["credits_used"] == 0.05
+    usage = client.get("/api/usage").json()
+    assert usage[0]["kind"] == "charge" and usage[0]["project_name"] == "clip.mp4"
 
     r = client.get(f"/api/projects/{pid}/output?download=true")
     assert r.status_code == 200 and "clip_clean.mp4" in r.headers["content-disposition"]

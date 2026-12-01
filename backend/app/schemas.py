@@ -91,3 +91,13 @@ class AccountOut(BaseModel):
     gemini_model: str
     file_ttl_hours: int
     max_upload_mb: int
+
+
+class UsageOut(BaseModel):
+    id: int
+    project_id: str | None
+    project_name: str | None
+    kind: str
+    credits: float
+    note: str | None
+    created_at: datetime
