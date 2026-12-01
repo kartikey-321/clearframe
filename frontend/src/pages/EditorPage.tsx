@@ -445,6 +445,9 @@ function Editor({ project: p, setProject, reload, geminiEnabled, onProcessed }: 
           {actionError && <div className="note red">{actionError}</div>}
           {p.status === 'failed' && p.error && <div className="note red">{p.error}</div>}
           {p.preview_status === 'failed' && p.preview_error && <div className="note red">Preview failed: {p.preview_error}</div>}
+          {p.preview_status === 'done' && p.preview_error && (
+            <div className="note">Preview used the local OpenCV fill. {p.preview_error.replace(/^opencv fallback: /, '')}.</div>
+          )}
         </section>
 
         <aside className="panel">

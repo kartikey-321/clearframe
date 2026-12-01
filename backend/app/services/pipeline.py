@@ -147,6 +147,8 @@ def run_clean(job: CleanJob) -> None:
             return
         if job.preview:
             p.preview_status, p.preview_progress, p.preview_start = "done", 1.0, job.preview_start
+            # a finished preview that couldn't use Gemini carries the reason as a warning
+            p.preview_error = stats.engine if stats.engine.startswith("opencv fallback") else None
         else:
             p.status, p.stage, p.progress = Status.DONE, None, 1.0
             p.output_ext = stats.ext
@@ -268,13 +270,16 @@ def _clean(s: _Snapshot, job: CleanJob, progress: _Progress) -> _Stats:
                 if img is not None:
                     keyframes[i] = img
                 progress(0.4 * done / len(plan))
+        reason = next((f.fatal_error or f.last_error for f in fillers.values() if f.fatal_error or f.last_error), None)
         if keyframes:
             engine = f"gemini+temporal ({len(keyframes)}/{len(plan)} keyframes)"
+            if len(keyframes) < len(plan) and reason:
+                engine += f"; OpenCV for the rest: {reason}"
         else:
-            engine = "opencv (gemini unavailable)"
-            log.warning("No usable Gemini keyframes for %s, falling back to OpenCV", s.id)
+            engine = f"opencv fallback: {reason or 'Gemini unavailable'}"
+            log.warning("No usable Gemini keyframes for %s, falling back to OpenCV (%s)", s.id, reason)
     elif model != "fast" and not cfg.gemini_enabled:
-        engine = "opencv (no GEMINI_API_KEY)"
+        engine = "opencv fallback: GEMINI_API_KEY is not set"
     pass_a = 0.4 if plan else 0.0
 
     # ---- pass B: every frame

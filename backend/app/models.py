@@ -77,7 +77,7 @@ class Project(Base):
     output_size_bytes: Mapped[int | None] = mapped_column(BigInteger)
     frames_cleaned: Mapped[int] = mapped_column(Integer, default=0)
     quality_score: Mapped[float | None] = mapped_column(Float)
-    engine: Mapped[str | None] = mapped_column(String(40))
+    engine: Mapped[str | None] = mapped_column(Text)
     flagged_ranges: Mapped[list] = mapped_column(JSONB, default=list)
     credits_charged: Mapped[float] = mapped_column(Float, default=0.0)
 

@@ -98,6 +98,8 @@ class GeminiFiller:
         self.model = model
         self.max_side = max_side
         self.retries = retries
+        self.last_error: str | None = None
+        self.fatal_error: str | None = None
 
     def fill(self, crop: np.ndarray, mask: np.ndarray) -> np.ndarray | None:
         """Return a crop-sized BGR image, or None if Gemini failed / was unusable."""
@@ -119,21 +121,56 @@ class GeminiFiller:
         )
         contents = [GEMINI_PROMPT, types.Part.from_bytes(data=buf.getvalue(), mime_type="image/png")]
 
+        from google.genai import errors
+
+        if self.fatal_error:  # key/quota/model problem already seen: don't keep hammering the API
+            return None
         for attempt in range(self.retries + 1):
             try:
                 resp = self._client.models.generate_content(model=self.model, contents=contents, config=config)
                 img = _first_image(resp)
                 if img is None:
-                    log.warning("Gemini returned no image (attempt %d)", attempt + 1)
+                    self.last_error = "Gemini returned no image (possibly blocked by safety filters)"
+                    log.warning("%s (attempt %d)", self.last_error, attempt + 1)
                     continue
                 out = cv2.resize(img, (w, h), interpolation=cv2.INTER_CUBIC)
                 if _usable(crop, out, mask):
                     return out
-                log.warning("Gemini output rejected by sanity check (attempt %d)", attempt + 1)
-            except Exception as exc:  # network, quota, safety blocks...
+                self.last_error = "Gemini output changed the image outside the mask"
+                log.warning("%s (attempt %d)", self.last_error, attempt + 1)
+            except errors.APIError as exc:
+                self.last_error = _describe_api_error(exc, self.model)
+                log.warning("Gemini call failed (attempt %d): %s", attempt + 1, exc)
+                if _is_fatal(exc):
+                    self.fatal_error = self.last_error
+                    return None
+                time.sleep(1.5 * (attempt + 1))
+            except Exception as exc:  # network errors etc.
+                self.last_error = f"Gemini request failed: {exc}"[:200]
                 log.warning("Gemini call failed (attempt %d): %s", attempt + 1, exc)
                 time.sleep(1.5 * (attempt + 1))
         return None
+
+
+def _is_fatal(exc) -> bool:
+    """Errors that won't fix themselves by retrying within this job."""
+    msg = str(exc)
+    if exc.code in (400, 401, 403, 404):
+        return True
+    return exc.code == 429 and ("limit: 0" in msg or "per day" in msg)
+
+
+def _describe_api_error(exc, model: str) -> str:
+    msg = str(exc)
+    if exc.code == 429 and "limit: 0" in msg:
+        return f"Gemini quota is 0 for {model} on the free tier; enable billing on the API key's Google Cloud project"
+    if exc.code == 429:
+        return "Gemini rate limit / quota exceeded"
+    if exc.code in (401, 403) or "API key not valid" in msg:
+        return "Gemini rejected the API key"
+    if exc.code == 404:
+        return f"Gemini model '{model}' not found for this key"
+    return f"Gemini error {exc.code}: {getattr(exc, 'message', '') or msg}"[:200]
 
 
 def _first_image(resp) -> np.ndarray | None:
