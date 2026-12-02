@@ -101,6 +101,11 @@ def erode(mask: np.ndarray, radius: float) -> np.ndarray:
     return np.where(dist > radius, 255, 0).astype(np.uint8)
 
 
+def fill_holes(mask: np.ndarray) -> np.ndarray:
+    """Fill enclosed holes, e.g. the solid centre of an icon whose outline was detected."""
+    return np.where(ndimage.binary_fill_holes(mask > 0), 255, 0).astype(np.uint8)
+
+
 def close_rect(binary: np.ndarray, kx: int, ky: int) -> np.ndarray:
     return ndimage.binary_closing(binary, structure=np.ones((ky, kx), bool), border_value=0)
 

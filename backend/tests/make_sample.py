@@ -16,6 +16,21 @@ from scipy import ndimage
 SS = 4  # supersampling for anti-aliased text
 
 
+def render_icon(width: int, height: int, opacity: float = 0.3) -> np.ndarray:
+    """Alpha map of a solid four-point sparkle in the bottom-right (like the real Flow/Veo mark)."""
+    canvas = Image.new("L", (width * SS, height * SS), 0)
+    draw = ImageDraw.Draw(canvas)
+    r = height * 0.04 * SS
+    cx, cy = width * SS * 0.905, height * SS * 0.83
+    pts = []
+    for k in range(64):  # concave four-point star (astroid-like)
+        t = 2 * np.pi * k / 64
+        pts.append((cx + r * np.cos(t) ** 3, cy + r * np.sin(t) ** 3))
+    draw.polygon(pts, fill=255)
+    small = canvas.resize((width, height), Image.Resampling.BOX)
+    return np.asarray(small, np.float32) / 255.0 * opacity
+
+
 def render_mark(width: int, height: int) -> tuple[np.ndarray, tuple[int, int, int, int]]:
     """Alpha map (0..0.6) of a white 'Flow' wordmark + sparkle, and its bbox (x, y, w, h)."""
     font = ImageFont.load_default(size=int(height * 0.045 * SS))
@@ -54,9 +69,10 @@ def main() -> None:
     ap.add_argument("--height", type=int, default=720)
     ap.add_argument("--seconds", type=float, default=4.0)
     ap.add_argument("--fps", type=int, default=24)
+    ap.add_argument("--icon", action="store_true", help="solid sparkle icon only (no wordmark)")
     a = ap.parse_args()
 
-    alpha, _ = render_mark(a.width, a.height)
+    alpha = render_icon(a.width, a.height) if a.icon else render_mark(a.width, a.height)[0]
     rng = np.random.default_rng(0)
     tex = ndimage.gaussian_filter(rng.normal(0, 18, (a.height, a.width * 2)).astype(np.float32), 2.5)
     cmd = ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{a.width}x{a.height}",

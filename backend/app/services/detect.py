@@ -118,7 +118,7 @@ def detect(path: Path, info: media.VideoInfo, progress=lambda p: None) -> Detect
     region = np.zeros((ah, aw), np.uint8)
     region[y0:y1, x0:x1] = np.where(box_sel, 255, 0)
     region = np.where(im.close_rect(region > 0, 5, 5), 255, 0).astype(np.uint8)
-    region = im.dilate(region, 1.5)
+    region = im.dilate(im.fill_holes(region), 1.5)
 
     template = (persistence[y0:y1, x0:x1] > PERSIST_THRESHOLD).astype(np.float32)
     t_sum = max(1.0, float(template.sum()))
@@ -160,7 +160,8 @@ def detect(path: Path, info: media.VideoInfo, progress=lambda p: None) -> Detect
 
     opacity = _estimate_opacity(samples, region)
 
-    mask = im.to_mask(im.resize(region, W, H), 60)
+    mask = im.fill_holes(im.to_mask(im.resize(region, W, H), 60))
+    mask = refine_mask(path, info, mask, every)
     bx, by, bw, bh = im.bounding_rect(mask)
     progress(1.0)
 
@@ -179,6 +180,58 @@ def detect(path: Path, info: media.VideoInfo, progress=lambda p: None) -> Detect
             "track": track,
         },
     )
+
+
+def refine_mask(path: Path, info: media.VideoInfo, coarse: np.ndarray, every: int, max_frames: int = 32) -> np.ndarray:
+    """Grow the coarse (edge-based) mask to every pixel the overlay actually changes.
+
+    Edges only find outlines. An overlay also shifts the brightness of its solid fill and
+    its soft anti-aliased rim by the same amount in every frame, while the scene beneath
+    changes. So, at full resolution around the mark, compare each sampled frame with a
+    smooth background estimated from beyond the mark and keep pixels whose median
+    difference across frames is clearly non-zero.
+    """
+    W, H = info.width, info.height
+    bx, by, bw, bh = im.bounding_rect(coarse)
+    if bw == 0:
+        return coarse
+    reach = max(4, int(0.25 * max(bw, bh)) + 4)  # how far beyond the coarse mask the mark may extend
+    pad = 3 * reach
+    x0, y0 = max(0, bx - pad), max(0, by - pad)
+    x1, y1 = min(W, bx + bw + pad), min(H, by + bh + pad)
+    local = coarse[y0:y1, x0:x1]
+    zone = im.dilate(local, reach)  # unknown area: the mark plus a margin; background comes from outside it
+
+    diffs = []
+    for f in media.iter_frames(path, W, H, gray=True, select_every=every, crop=(x0, y0, x1 - x0, y1 - y0)):
+        f = f.astype(np.float32)
+        bg = im.smooth_fill(f, zone, max(3.0, reach))
+        diffs.append(f - bg)
+        if len(diffs) >= max_frames:
+            break
+    if len(diffs) < 2:
+        return coarse
+    med = np.median(np.stack(diffs), axis=0)
+    ring = (im.dilate(zone, reach) > 0) & (zone == 0)
+    noise = float(np.median(np.abs(med[ring]))) if ring.any() else 1.0
+    # the overlay's own strength: how much it shifts pixels inside the filled coarse mask
+    strength = float(np.median(np.abs(med[local > 0]))) if (local > 0).any() else 0.0
+    threshold = max(3.0, 4.0 * noise, 0.25 * strength)
+
+    # only a thin rim beyond the detected shape may be added (anti-aliasing / soft edge),
+    # so static scene detail next to the mark is never swallowed into the mask
+    rim = max(2.0, 0.08 * max(bw, bh))
+    evidence = (np.abs(med) > threshold) & (im.dilate(local, rim) > 0)
+    grown = im.fill_holes(np.where(evidence | (local > 0), 255, 0).astype(np.uint8))
+    # keep only pieces connected to the coarse mark (drops stray scene pixels in the margin)
+    labels, comps = im.connected_components(grown > 0)
+    keep = {i for i, _, _ in comps if (local[labels == i] > 0).any()}
+    grown = np.where(np.isin(labels, list(keep)), 255, 0).astype(np.uint8)
+    grown = im.dilate(grown, 1.5)  # cover the last anti-aliased pixel
+
+    out = coarse.copy()
+    out[y0:y1, x0:x1] = np.maximum(local, grown)
+    return out
 
 
 def _smooth_track(offsets: list[tuple[int, int] | None], scale: float) -> list[list[int]]:

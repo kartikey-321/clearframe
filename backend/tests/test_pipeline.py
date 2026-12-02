@@ -129,3 +129,54 @@ def test_gemini_failure_falls_back_to_lama():
     engine, warning = pipeline._describe_engine(stats, Local(), used_gemini=True)
     assert "fallback" in engine and "quota" in warning
     assert comp.keys == [0, 5]
+
+
+@pytest.fixture(scope="module")
+def icon_sample(tmp_path_factory) -> Path:
+    import subprocess
+    import sys
+
+    out = tmp_path_factory.mktemp("media") / "icon.mp4"
+    subprocess.run([sys.executable, "-m", "tests.make_sample", str(out), "--width", "1280", "--height", "720",
+                    "--seconds", "2", "--icon"], check=True, cwd=Path(__file__).parent.parent)  # fmt: skip
+    return out
+
+
+def test_mask_covers_solid_icon_completely(icon_sample):
+    """Regression: edge detection alone produced a hollow ring, leaving the icon's centre as a dot."""
+    from tests.make_sample import render_icon
+
+    info = media.probe(icon_sample)
+    mask = detect.detect(icon_sample, info).mask
+    alpha = render_icon(1280, 720)
+    visible = alpha > 0.01
+    covered = (mask[visible] > 0).mean()
+    assert covered > 0.995, f"mask covers only {covered:.1%} of the icon"
+    # and it doesn't balloon: at most ~3x the icon's own area
+    assert (mask > 0).sum() < 3 * visible.sum()
+
+
+@pytest.mark.skipif(not get_settings().lama_model_path.exists(), reason="LaMa model not downloaded")
+def test_no_residual_dot_after_fill(icon_sample):
+    """Cleaned pixels must match the true background: no ghost, outline or dot left behind."""
+    from tests.make_sample import background, render_icon
+
+    info = media.probe(icon_sample)
+    mask = im.dilate(detect.detect(icon_sample, info).mask, 6)
+    frame = next(media.iter_frames(icon_sample, 1280, 720)).copy()
+    cfg = get_settings()
+    out = inpaint.LamaFiller.get(cfg.lama_model_path, cfg.lama_device).fill(frame, mask)
+
+    rng = np.random.default_rng(0)
+    from scipy import ndimage
+
+    tex = ndimage.gaussian_filter(rng.normal(0, 18, (720, 2560)).astype(np.float32), 2.5)
+    truth = np.clip(background(0.0, 1280, 720, tex), 0, 255)
+    icon = render_icon(1280, 720) > 0.01
+    before = np.abs(frame[icon].astype(float) - truth[icon]).mean()
+    err = np.abs(out[icon].astype(float) - truth[icon])
+    # the mark itself was a ~50-level brightening; what's left must be at noise level
+    assert before > 30
+    assert err.mean() < 12 and np.percentile(err, 99) < 40, (err.mean(), np.percentile(err, 99))
+    # no bright blob: the cleaned area is not systematically brighter than the truth
+    assert (out[icon].astype(float) - truth[icon]).mean() < 6
