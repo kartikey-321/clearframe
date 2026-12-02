@@ -324,10 +324,20 @@ function Editor({ project: p, setProject, reload, engine, lamaReady, onProcessed
             <button className={`tool${tool === 'box' ? ' active' : ''}`} onClick={() => setTool('box')} disabled={!editable}>
               <SquareDashed size={15} /> Box select
             </button>
-            <button className={`tool${tool === 'brush' ? ' active' : ''}`} onClick={() => setTool('brush')} disabled={!editable}>
+            <button
+              className={`tool${tool === 'brush' ? ' active' : ''}`}
+              onClick={() => setTool('brush')}
+              disabled={!editable}
+              title="Paint over anything else you want removed"
+            >
               <Brush size={15} /> Brush
             </button>
-            <button className={`tool${tool === 'erase' ? ' active' : ''}`} onClick={() => setTool('erase')} disabled={!editable}>
+            <button
+              className={`tool${tool === 'erase' ? ' active' : ''}`}
+              onClick={() => setTool('erase')}
+              disabled={!editable}
+              title="Shrinks the red mask. Only erase areas you want left untouched, not the watermark itself"
+            >
               <Eraser size={15} /> Erase mask
             </button>
             {(tool === 'brush' || tool === 'erase') && (
@@ -500,7 +510,9 @@ function Editor({ project: p, setProject, reload, engine, lamaReady, onProcessed
             </div>
             <div className="caption" style={{ marginTop: 10 }}>
               Engine:{' '}
-              {engine === 'gemini' && settings.model !== 'fast'
+              {det?.method === 'exact'
+                ? 'exact overlay removal for the Flow sparkle (no AI fill, runs locally)'
+                : engine === 'gemini' && settings.model !== 'fast'
                 ? 'Gemini keyframes (local LaMa as fallback)'
                 : 'local LaMa on this Mac, no data leaves your machine'}
             </div>
@@ -572,6 +584,15 @@ function DetectionChip({ p }: { p: Project }) {
     return (
       <span className="pill pill-lg pill-green">
         <Check size={14} /> Mask set manually
+      </span>
+    )
+  if (det.method === 'exact')
+    return (
+      <span
+        className="pill pill-lg pill-green"
+        title="The Flow sparkle is a known semi-transparent overlay, so it is subtracted exactly: no AI fill, no leftover mark. Editing the mask switches to AI inpainting."
+      >
+        <Check size={14} /> Flow sparkle found · exact removal
       </span>
     )
   if (p.status === 'needs_review' || det.confidence < 0.6)

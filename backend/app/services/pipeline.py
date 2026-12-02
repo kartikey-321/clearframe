@@ -20,7 +20,7 @@ import numpy as np
 from ..config import get_settings
 from ..db import session_scope
 from ..models import Project, Status, utcnow
-from . import credits, detect, inpaint, media
+from . import credits, detect, inpaint, media, sparkle
 from . import imaging as im
 
 log = logging.getLogger(__name__)
@@ -261,24 +261,6 @@ def _clean(s: _Snapshot, job: CleanJob, progress: _Progress) -> _Stats:
     settings = {**s.settings}
     model = settings.get("model", "balanced")
 
-    base_mask = im.load_mask(out_dir / "mask.png")
-    if base_mask is None or base_mask.shape != (H, W) or not base_mask.any():
-        raise RuntimeError("No watermark mask: run auto-detect or draw one first")
-    base_mask = im.dilate(base_mask, int(settings.get("mask_padding", 6)))
-    track = s.detection.get("track")
-    bx, by, bw, bh = im.bounding_rect(base_mask)
-    box = inpaint.context_box((bx, by, bw, bh), track, W, H)
-    mask_crop = base_mask[box.y0 : box.y1, box.x0 : box.x1]
-
-    # region inside the crop that any (moving) mask position + feather can touch
-    rx, ry, rw, rh = im.bounding_rect(mask_crop)
-    if track:
-        dxs, dys = [t[0] for t in track], [t[1] for t in track]
-        rx, rw = rx + min(dxs), rw + max(dxs) - min(dxs)
-        ry, rh = ry + min(dys), rh + max(dys) - min(dys)
-    margin = 12
-    region = inpaint.Box(max(0, rx - margin), max(0, ry - margin), min(box.w, rx + rw + margin), min(box.h, ry + rh + margin))
-
     if job.preview:
         start = int(np.clip(round(job.preview_start * s.fps), 0, max(0, s.frame_count - 1)))
         end = min(s.frame_count, start + int(round(PREVIEW_SECONDS * s.fps)))
@@ -286,48 +268,92 @@ def _clean(s: _Snapshot, job: CleanJob, progress: _Progress) -> _Stats:
         start, end = 0, s.frame_count
     seek = (start / s.fps, (end - start) / s.fps) if job.preview else (None, None)
 
-    def mask_at(i: int) -> np.ndarray:
-        if not track:
-            return mask_crop
-        dx, dy = track[min(i, len(track) - 1)]
-        return im.shift(mask_crop, dx, dy)
+    star = sparkle.Sparkle.from_dict(s.detection.get("sparkle")) if s.detection.get("method") == "exact" else None
+    if star is not None:
+        # Flow sparkle: undo the overlay exactly, frame by frame. Nothing is inpainted.
+        x0, y0, x1, y1 = sparkle.bbox(star, W, H)
+        box = inpaint.Box(x0, y0, x1, y1)
+        cov = sparkle.sparkle_coverage((box.h, box.w), star, x0, y0)
+        rim = sparkle.seam(cov)
+        star_mask = np.where(cov > 0.01, 255, 0).astype(np.uint8)
 
-    # ---- engines
-    lama = inpaint.LamaFiller.get(cfg.lama_model_path, cfg.lama_device, cfg.lama_max_side)
-    gemini = None
-    if cfg.use_gemini:
-        gemini = {
-            "balanced": inpaint.GeminiFiller(cfg.gemini_api_key, cfg.gemini_image_model),
-            "studio": inpaint.GeminiFiller(cfg.gemini_api_key, cfg.gemini_studio_model),
-        }
+        def mask_at(i: int) -> np.ndarray:
+            return star_mask
 
-    # ---- pass A: model-filled keyframes, streamed from a cropped decode
-    flagged = [] if job.preview else s.flagged
-    plan = keyframe_plan(start, end, s.fps, model, flagged, gemini is not None)
-    composer = inpaint.HybridInpainter((box.h, box.w), region, max(bw, bh) // 3 or 8, temporal=model != "fast")
-    kstats = _KeyframeStats()
-    progress(0.0, f"Inpainting {len(plan)} keyframes")
-    batch: list[tuple[int, np.ndarray]] = []
-    done = 0
-    try:
-        for k, crop in enumerate(media.iter_frames(src, W, H, start=seek[0], duration=seek[1], crop=(box.x0, box.y0, box.w, box.h))):
-            idx = start + k
-            if idx >= end:
-                break
-            if idx in plan:
-                batch.append((idx, crop.copy()))
-            if len(batch) >= KEYFRAME_BATCH:
+        def clean(idx: int, crop: np.ndarray, m: np.ndarray) -> np.ndarray:
+            return sparkle.remove(crop, cov, star.alpha, rim)
+
+        engine, warning = "Exact overlay removal (reverse alpha blending, no AI fill)", None
+        p_encode = 0.0
+        # edge-survival scoring would punish real texture under the star; use the fit's outline residual
+        # (~1.0 = outline indistinguishable from the scene, MAX_RESIDUAL = the acceptance limit)
+        fixed_quality = round(100 * float(np.clip(1 - 0.5 * max(0.0, star.residual - 1) / (sparkle.MAX_RESIDUAL - 1), 0, 1)), 1)
+    else:
+        base_mask = im.load_mask(out_dir / "mask.png")
+        if base_mask is None or base_mask.shape != (H, W) or not base_mask.any():
+            raise RuntimeError("No watermark mask: run auto-detect or draw one first")
+        base_mask = im.dilate(base_mask, int(settings.get("mask_padding", 6)))
+        track = s.detection.get("track")
+        bx, by, bw, bh = im.bounding_rect(base_mask)
+        box = inpaint.context_box((bx, by, bw, bh), track, W, H)
+        mask_crop = base_mask[box.y0 : box.y1, box.x0 : box.x1]
+
+        # region inside the crop that any (moving) mask position + feather can touch
+        rx, ry, rw, rh = im.bounding_rect(mask_crop)
+        if track:
+            dxs, dys = [t[0] for t in track], [t[1] for t in track]
+            rx, rw = rx + min(dxs), rw + max(dxs) - min(dxs)
+            ry, rh = ry + min(dys), rh + max(dys) - min(dys)
+        margin = 12
+        region = inpaint.Box(max(0, rx - margin), max(0, ry - margin), min(box.w, rx + rw + margin), min(box.h, ry + rh + margin))
+
+        def mask_at(i: int) -> np.ndarray:
+            if not track:
+                return mask_crop
+            dx, dy = track[min(i, len(track) - 1)]
+            return im.shift(mask_crop, dx, dy)
+
+        # ---- engines
+        lama = inpaint.LamaFiller.get(cfg.lama_model_path, cfg.lama_device, cfg.lama_max_side)
+        gemini = None
+        if cfg.use_gemini:
+            gemini = {
+                "balanced": inpaint.GeminiFiller(cfg.gemini_api_key, cfg.gemini_image_model),
+                "studio": inpaint.GeminiFiller(cfg.gemini_api_key, cfg.gemini_studio_model),
+            }
+
+        # ---- pass A: model-filled keyframes, streamed from a cropped decode
+        flagged = [] if job.preview else s.flagged
+        plan = keyframe_plan(start, end, s.fps, model, flagged, gemini is not None)
+        composer = inpaint.HybridInpainter((box.h, box.w), region, max(bw, bh) // 3 or 8, temporal=model != "fast")
+        kstats = _KeyframeStats()
+        progress(0.0, f"Inpainting {len(plan)} keyframes")
+        batch: list[tuple[int, np.ndarray]] = []
+        done = 0
+        try:
+            for k, crop in enumerate(media.iter_frames(src, W, H, start=seek[0], duration=seek[1], crop=(box.x0, box.y0, box.w, box.h))):
+                idx = start + k
+                if idx >= end:
+                    break
+                if idx in plan:
+                    batch.append((idx, crop.copy()))
+                if len(batch) >= KEYFRAME_BATCH:
+                    _fill_keyframes(batch, plan, mask_at, composer, lama, gemini, kstats)
+                    done += len(batch)
+                    batch = []
+                    progress(0.5 * done / max(1, len(plan)))
+            if batch:
                 _fill_keyframes(batch, plan, mask_at, composer, lama, gemini, kstats)
-                done += len(batch)
-                batch = []
-                progress(0.5 * done / max(1, len(plan)))
-        if batch:
-            _fill_keyframes(batch, plan, mask_at, composer, lama, gemini, kstats)
-    finally:
-        lama.release_cache()
+        finally:
+            lama.release_cache()
+
+        clean = composer.process
+        engine, warning = _describe_engine(kstats, lama, gemini is not None)
+        p_encode = 0.5
+        fixed_quality = None
 
     # ---- pass B: composite every frame and encode
-    progress(0.5, "Cleaning frames")
+    progress(p_encode, "Cleaning frames")
     container, codec_args = (
         ("mp4", ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18"]) if job.preview else media.output_spec(s.ext, settings.get("format", "source"))
     )
@@ -355,13 +381,13 @@ def _clean(s: _Snapshot, job: CleanJob, progress: _Progress) -> _Stats:
             frame = frame.copy()
             crop = frame[box.y0 : box.y1, box.x0 : box.x1]
             m = mask_at(idx)
-            cleaned = composer.process(idx, crop, m)
+            cleaned = clean(idx, crop, m)
             if k % 6 == 0:
                 quality.sample(crop, cleaned, m)
             frame[box.y0 : box.y1, box.x0 : box.x1] = cleaned
             writer.write(frame)
             frames += 1
-            progress(0.5 + 0.48 * k / n)
+            progress(p_encode + (0.98 - p_encode) * k / n)
         writer.close()
     except Exception:
         writer.abort()
@@ -373,9 +399,8 @@ def _clean(s: _Snapshot, job: CleanJob, progress: _Progress) -> _Stats:
             old.unlink()
     shutil.move(tmp, final)
     progress(1.0)
-
-    engine, warning = _describe_engine(kstats, lama, gemini is not None)
-    return _Stats(container, out_size, final.stat().st_size, frames, quality.score(), engine, warning)
+    score = quality.score() if fixed_quality is None else fixed_quality
+    return _Stats(container, out_size, final.stat().st_size, frames, score, engine, warning)
 
 
 def _describe_engine(k: _KeyframeStats, lama: inpaint.LamaFiller, used_gemini: bool) -> tuple[str, str | None]:

@@ -7,13 +7,14 @@ Remove the visible Google Flow watermark from video clips you own. Clearframe fi
 
 ## How it works
 
-1. **Detect.** The detector samples frames and looks for edges that stay in the same place while the scene changes. It gives extra weight to the corners, because Flow usually puts the mark bottom-right. A second pass over every frame uses template matching to build the per-frame presence track (the blue bar in the editor), the motion offsets and an opacity estimate.
-2. **Inpaint.** Only a crop around the mark is processed, so even 4K clips stay light on memory. The model fills *keyframes*:
+1. **The Flow sparkle is removed exactly.** The four-point sparkle that Flow / Veo adds is a fixed white shape blended at about 30% opacity. Its per-pixel coverage was measured from real clips and is stored in `backend/app/assets/flow_sparkle.npz`. For each video the app locates it, fits its centre, size and opacity, and then subtracts the overlay: `original = (shown − a·A·255) / (1 − a·A)`. No pixels are invented, so no ghost, outline or dot is left. This takes about 2 s per 8 s clip and uses no AI model. The fit is accepted only if the star's outline disappears into the surrounding scene; otherwise, or if you edit the mask by hand, the generic path below is used.
+2. **Detect (other marks).** The detector samples frames and looks for edges that stay in the same place while the scene changes. It gives extra weight to the corners, because Flow usually puts the mark bottom-right. A second pass over every frame uses template matching to build the per-frame presence track (the blue bar in the editor), the motion offsets and an opacity estimate.
+3. **Inpaint.** Only a crop around the mark is processed, so even 4K clips stay light on memory. The model fills *keyframes*:
    - **Local LaMa** is the default. It's the big-lama model, running with PyTorch on the Apple GPU (MPS), at about 1.2 s per keyframe on an M2. Nothing leaves the machine.
    - **Gemini** is optional, enabled with `INPAINT_ENGINE=gemini`, and used for Balanced and Studio. The masked area is painted magenta and Gemini fills it in. Outputs that change anything outside the mask are rejected, and those keyframes, along with any API errors, fall back to local LaMa.
    - **Tiers:** Fast uses a keyframe every 1 s, Balanced every 0.5 s, and Studio every 0.25 s. With Gemini, Balanced and Studio use every 2 s and 0.75 s, to limit API cost.
    - **Frames in between** take texture from the nearest model keyframes and lighting from the current frame. They also get a light temporal blend so they don't flicker.
-3. **Export.** Frames are piped back through ffmpeg, which re-encodes to the source format (or H.264 / HEVC). The audio stream is copied untouched whenever the container allows.
+4. **Export.** Frames are piped back through ffmpeg, which re-encodes to the source format (or H.264 / HEVC). The audio stream is copied untouched whenever the container allows.
 
 Invisible provenance data such as SynthID is not touched. Media files are deleted 24 hours after processing finishes.
 

@@ -15,7 +15,7 @@ from pathlib import Path
 import numpy as np
 
 from . import imaging as im
-from . import media
+from . import media, sparkle
 
 ANALYSIS_WIDTH = 960
 SAMPLE_FRAMES = 48
@@ -89,6 +89,44 @@ def _ring(shape: tuple[int, int], x: int, y: int, w: int, h: int, pad: int) -> n
 
 
 def detect(path: Path, info: media.VideoInfo, progress=lambda p: None) -> DetectionResult:
+    # The Flow / Veo sparkle has a known shape: fit it and remove it exactly (no inpainting).
+    try:
+        star = sparkle.fit(path, info)
+    except Exception:  # never let the fast path break detection
+        star = None
+    if star is not None:
+        progress(1.0)
+        return _sparkle_result(star, info)
+    progress(0.1)
+    return _detect_generic(path, info, lambda p: progress(0.1 + 0.9 * p))
+
+
+def _sparkle_result(star: sparkle.Sparkle, info: media.VideoInfo) -> DetectionResult:
+    W, H, n = info.width, info.height, info.frame_count
+    mask = sparkle.mask(star, W, H)
+    bx, by, bw, bh = im.bounding_rect(mask)
+    # gated at MIN_NCC, so this is >= REVIEW_CONFIDENCE; a clean fit / strong match pushes it up
+    confidence = float(np.clip(REVIEW_CONFIDENCE + 0.4 * max(star.score, (star.ncc - sparkle.MIN_NCC) / 0.4), REVIEW_CONFIDENCE, 0.99))
+    return DetectionResult(
+        mask=mask,
+        info={
+            "source": "auto",
+            "method": "exact",
+            "sparkle": star.to_dict(),
+            "bbox": [bx, by, bw, bh],
+            "confidence": round(confidence, 3),
+            "position": position_label(star.cx, star.cy, W, H),
+            "motion": "Static",
+            "opacity": round(star.alpha, 2),
+            "presence": "1" * n,
+            "found_frames": n,
+            "total_frames": n,
+            "track": None,
+        },
+    )
+
+
+def _detect_generic(path: Path, info: media.VideoInfo, progress=lambda p: None) -> DetectionResult:
     W, H = info.width, info.height
     aw, ah, scale = analysis_size(W, H)
 

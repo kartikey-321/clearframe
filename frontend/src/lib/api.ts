@@ -21,6 +21,8 @@ export interface ProjectSettings {
 
 export interface Detection {
   source: 'auto' | 'manual' | 'fallback'
+  /** 'exact': the Flow sparkle is removed by reverse alpha blending (no AI fill) */
+  method?: 'exact' | 'inpaint'
   bbox: [number, number, number, number]
   confidence: number
   position: string

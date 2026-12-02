@@ -51,6 +51,21 @@ def render_mark(width: int, height: int) -> tuple[np.ndarray, tuple[int, int, in
     return alpha, bbox
 
 
+def render_flow_sparkle(width: int, height: int, opacity: float = 0.3) -> np.ndarray:
+    """Alpha map of the real Flow/Veo sparkle (the measured template) at its usual spot."""
+    from app.services import sparkle
+
+    t = sparkle.template()
+    cx, cy = sparkle.expected_center(width, height)
+    r = t.r * min(width, height) / t.ref_short_side
+    return sparkle.coverage((height, width), cx, cy, r) * opacity
+
+
+def texture(width: int, height: int) -> np.ndarray:
+    rng = np.random.default_rng(0)
+    return ndimage.gaussian_filter(rng.normal(0, 18, (height, width * 2)).astype(np.float32), 2.5)
+
+
 def background(t: float, width: int, height: int, tex: np.ndarray) -> np.ndarray:
     ys, xs = np.mgrid[0:height, 0:width].astype(np.float32)
     shift = t * 60
@@ -69,12 +84,17 @@ def main() -> None:
     ap.add_argument("--height", type=int, default=720)
     ap.add_argument("--seconds", type=float, default=4.0)
     ap.add_argument("--fps", type=int, default=24)
-    ap.add_argument("--icon", action="store_true", help="solid sparkle icon only (no wordmark)")
+    ap.add_argument("--icon", action="store_true", help="solid astroid sparkle only (no wordmark)")
+    ap.add_argument("--flow", action="store_true", help="the real Flow/Veo sparkle (measured shape)")
     a = ap.parse_args()
 
-    alpha = render_icon(a.width, a.height) if a.icon else render_mark(a.width, a.height)[0]
-    rng = np.random.default_rng(0)
-    tex = ndimage.gaussian_filter(rng.normal(0, 18, (a.height, a.width * 2)).astype(np.float32), 2.5)
+    if a.flow:
+        alpha = render_flow_sparkle(a.width, a.height)
+    elif a.icon:
+        alpha = render_icon(a.width, a.height)
+    else:
+        alpha = render_mark(a.width, a.height)[0]
+    tex = texture(a.width, a.height)
     cmd = ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{a.width}x{a.height}",
            "-r", str(a.fps), "-i", "pipe:0", "-f", "lavfi", "-i", f"sine=frequency=440:duration={a.seconds}",
            "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(a.out)]  # fmt: skip

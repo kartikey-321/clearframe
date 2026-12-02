@@ -22,6 +22,7 @@ class Estimate(BaseModel):
 
 class Detection(BaseModel):
     source: str
+    method: str = "inpaint"  # "exact": Flow sparkle removed by reverse alpha blending
     bbox: list[int]
     confidence: float
     position: str

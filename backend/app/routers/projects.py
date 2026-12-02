@@ -34,13 +34,15 @@ def to_out(p: Project) -> ProjectOut:
     det = dict(p.detection) if p.detection else None
     if det:
         det.pop("track", None)
+        det.pop("sparkle", None)
     return ProjectOut(
         **{k: getattr(p, k) for k in ProjectOut.model_fields if hasattr(p, k) and k not in {"detection", "estimate", "has_proxy"}},
         detection=det,
         has_proxy=(pipeline.project_dir(p.id) / "proxy.mp4").exists(),
         estimate={
             "credits": credits.cost(p.duration, model),
-            "seconds": credits.estimate_seconds(p.width, p.height, p.frame_count, p.duration, model),
+            "seconds": credits.estimate_seconds(p.width, p.height, p.frame_count, p.duration, model,
+                                                exact=bool(det and det.get("method") == "exact")),  # fmt: skip
         },
     )
 

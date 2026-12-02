@@ -53,10 +53,12 @@ def cost(duration_s: float, model: str) -> float:
     return round(duration_s / 60.0 * RATES.get(model, RATES["balanced"]), 2)
 
 
-def estimate_seconds(width: int, height: int, frame_count: int, duration: float, model: str) -> int:
+def estimate_seconds(width: int, height: int, frame_count: int, duration: float, model: str, exact: bool = False) -> int:
     """Rough wall-clock estimate on an Apple-silicon laptop."""
     engine = engine_for(model)
     per_frame = 0.03 * (width * height / 1e6) + 0.03  # decode + composite + encode (measured on M2)
+    if exact:  # Flow sparkle: reverse alpha blending, no model calls
+        return max(3, int(round(frame_count * per_frame)))
     keys = keyframe_count(duration, model, engine)
     if engine == "gemini":
         model_time = keys * GEMINI_SECONDS / max(1, get_settings().gemini_concurrency)

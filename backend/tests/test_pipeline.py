@@ -180,3 +180,61 @@ def test_no_residual_dot_after_fill(icon_sample):
     assert err.mean() < 12 and np.percentile(err, 99) < 40, (err.mean(), np.percentile(err, 99))
     # no bright blob: the cleaned area is not systematically brighter than the truth
     assert (out[icon].astype(float) - truth[icon]).mean() < 6
+
+
+# ---------------------------------------------------------------- Flow sparkle: exact removal
+FW, FH = 1280, 720
+
+
+@pytest.fixture(scope="module")
+def flow_sample(tmp_path_factory) -> Path:
+    import subprocess
+    import sys
+
+    out = tmp_path_factory.mktemp("media") / "flow.mp4"
+    subprocess.run([sys.executable, "-m", "tests.make_sample", str(out), "--width", str(FW), "--height", str(FH),
+                    "--seconds", "2", "--flow"], check=True, cwd=Path(__file__).parent.parent)  # fmt: skip
+    return out
+
+
+def test_flow_sparkle_detected_as_exact(flow_sample):
+    from app.services import sparkle
+
+    d = detect.detect(flow_sample, media.probe(flow_sample)).info
+    assert d["method"] == "exact"
+    assert d["confidence"] >= detect.REVIEW_CONFIDENCE
+    s = sparkle.Sparkle.from_dict(d["sparkle"])
+    ex, ey = sparkle.expected_center(FW, FH)
+    assert abs(s.cx - ex) < 0.5 and abs(s.cy - ey) < 0.5
+    assert abs(s.alpha - 0.3) < 0.03
+    assert s.residual < 1.3
+
+
+def test_flow_sparkle_removed_without_trace(flow_sample):
+    """Cleaned pixels match the unmarked original: no ghost, outline or dots."""
+    from app.services import sparkle
+    from tests.make_sample import background, texture
+
+    info = media.probe(flow_sample)
+    s = sparkle.fit(flow_sample, info)
+    x0, y0, x1, y1 = sparkle.bbox(s, FW, FH)
+    cov = sparkle.sparkle_coverage((y1 - y0, x1 - x0), s, x0, y0)
+    star = cov > 0.01
+    tex = texture(FW, FH)
+    for i, frame in enumerate(media.iter_frames(flow_sample, FW, FH, select_every=12)):
+        truth = background(i * 12 / 24, FW, FH, tex)[y0:y1, x0:x1]
+        marked = frame[y0:y1, x0:x1].astype(np.float32)
+        cleaned = sparkle.remove(frame[y0:y1, x0:x1], cov, s.alpha).astype(np.float32)
+        before = np.abs(marked - truth)[star].mean()
+        after = np.abs(cleaned - truth)[star]
+        # compression noise is ~1-2 levels; the mark itself is ~50
+        assert before > 20
+        assert after.mean() < 3.0, after.mean()
+        assert np.percentile(after, 99) < 10
+
+
+def test_other_marks_are_not_treated_as_the_sparkle(icon_sample, sample):
+    """A differently-shaped star (or the wordmark) must fall back to the generic detector."""
+    for clip in (icon_sample, sample):
+        d = detect.detect(clip, media.probe(clip)).info
+        assert d.get("method", "inpaint") != "exact"
