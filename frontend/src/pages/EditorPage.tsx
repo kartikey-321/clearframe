@@ -11,9 +11,9 @@ type Pt = { x: number; y: number }
 
 const MASK_RGB = [123, 156, 255] as const
 const MODELS: { id: ModelTier; name: string; desc: string; rate: string }[] = [
-  { id: 'fast', name: 'Fast', desc: 'Frame-by-frame · ~1× realtime', rate: '1 cr/min' },
+  { id: 'fast', name: 'Fast', desc: 'Local LaMa · keyframe every 1 s', rate: '1 cr/min' },
   { id: 'balanced', name: 'Balanced', desc: 'Temporal fill · no flicker', rate: '2 cr/min' },
-  { id: 'studio', name: 'Studio', desc: 'Diffusion fill · best on textures', rate: '5 cr/min' },
+  { id: 'studio', name: 'Studio', desc: 'Dense keyframes · best on textures', rate: '5 cr/min' },
 ]
 
 export default function EditorPage() {
@@ -33,7 +33,8 @@ export default function EditorPage() {
       project={project}
       setProject={setProject}
       reload={reload}
-      geminiEnabled={account?.gemini_enabled ?? true}
+      engine={account?.inpaint_engine ?? 'lama'}
+      lamaReady={account?.lama_ready ?? true}
       onProcessed={() => navigate(`/projects/${project.id}/result`)}
     />
   )
@@ -55,11 +56,12 @@ interface EditorProps {
   project: Project
   setProject: (p: Project) => void
   reload: () => void
-  geminiEnabled: boolean
+  engine: 'lama' | 'gemini'
+  lamaReady: boolean
   onProcessed: () => void
 }
 
-function Editor({ project: p, setProject, reload, geminiEnabled, onProcessed }: EditorProps) {
+function Editor({ project: p, setProject, reload, engine, lamaReady, onProcessed }: EditorProps) {
   const video = useRef<HTMLVideoElement>(null)
   const canvas = useRef<HTMLCanvasElement>(null)
   const [tool, setTool] = useState<Tool>('auto')
@@ -446,7 +448,7 @@ function Editor({ project: p, setProject, reload, geminiEnabled, onProcessed }: 
           {p.status === 'failed' && p.error && <div className="note red">{p.error}</div>}
           {p.preview_status === 'failed' && p.preview_error && <div className="note red">Preview failed: {p.preview_error}</div>}
           {p.preview_status === 'done' && p.preview_error && (
-            <div className="note">Preview used the local OpenCV fill. {p.preview_error.replace(/^opencv fallback: /, '')}.</div>
+            <div className="note">Preview finished with a fallback. {p.preview_error}.</div>
           )}
         </section>
 
@@ -496,9 +498,15 @@ function Editor({ project: p, setProject, reload, geminiEnabled, onProcessed }: 
                 </button>
               ))}
             </div>
-            {!geminiEnabled && settings.model !== 'fast' && (
-              <div className="note" style={{ marginTop: 10 }}>
-                GEMINI_API_KEY isn't set, so this tier will use the local OpenCV fill.
+            <div className="caption" style={{ marginTop: 10 }}>
+              Engine:{' '}
+              {engine === 'gemini' && settings.model !== 'fast'
+                ? 'Gemini keyframes (local LaMa as fallback)'
+                : 'local LaMa on this Mac, no data leaves your machine'}
+            </div>
+            {!lamaReady && (
+              <div className="note red" style={{ marginTop: 10 }}>
+                LaMa model not found. Run <code>scripts/download_models.sh</code> and restart the API.
               </div>
             )}
           </div>

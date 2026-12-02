@@ -11,17 +11,17 @@ import logging
 import shutil
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
 
-import cv2
 import numpy as np
 
 from ..config import get_settings
 from ..db import session_scope
 from ..models import Project, Status, utcnow
 from . import credits, detect, inpaint, media
+from . import imaging as im
 
 log = logging.getLogger(__name__)
 
@@ -29,6 +29,7 @@ _executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="job")
 PREVIEW_SECONDS = 5.0
 REVIEW_CONFIDENCE = detect.REVIEW_CONFIDENCE
 BROWSER_CODECS = {"h264", "vp8", "vp9", "av1"}
+KEYFRAME_BATCH = 8
 
 
 def submit(fn, *args) -> None:
@@ -53,8 +54,8 @@ def source_path(p: Project) -> Path:
 class _Progress:
     """Throttled progress writer."""
 
-    def __init__(self, project_id: str, field: str = "progress", lo: float = 0.0, hi: float = 1.0):
-        self.id, self.field, self.lo, self.hi = project_id, field, lo, hi
+    def __init__(self, project_id: str, field: str = "progress"):
+        self.id, self.field = project_id, field
         self._last = 0.0
 
     def __call__(self, frac: float, stage: str | None = None) -> None:
@@ -62,12 +63,11 @@ class _Progress:
         if now - self._last < 0.5 and frac < 1.0 and stage is None:
             return
         self._last = now
-        value = round(self.lo + (self.hi - self.lo) * float(np.clip(frac, 0, 1)), 4)
         with session_scope() as db:
             p = db.get(Project, self.id)
             if p is None:
                 return
-            setattr(p, self.field, value)
+            setattr(p, self.field, round(float(np.clip(frac, 0, 1)), 4))
             if stage is not None and self.field == "progress":
                 p.stage = stage
 
@@ -86,9 +86,8 @@ def run_detection(project_id: str) -> None:
         out_dir = project_dir(project_id)
         if needs_proxy and not (out_dir / "proxy.mp4").exists():
             _make_proxy(src, out_dir / "proxy.mp4", info)
-        progress = _Progress(project_id)
-        result = detect.detect(src, info, progress=progress)
-        cv2.imwrite(str(out_dir / "mask.png"), result.mask)
+        result = detect.detect(src, info, progress=_Progress(project_id))
+        im.save_mask(out_dir / "mask.png", result.mask)
         with session_scope() as db:
             p = db.get(Project, project_id)
             p.detection = result.info
@@ -117,7 +116,7 @@ class CleanJob:
 
 
 def run_clean(job: CleanJob) -> None:
-    field = "preview_progress" if job.preview else "progress"
+    field_name = "preview_progress" if job.preview else "progress"
     with session_scope() as db:
         p = db.get(Project, job.project_id)
         if p is None:
@@ -129,7 +128,7 @@ def run_clean(job: CleanJob) -> None:
         snap = _Snapshot.of(p)
 
     try:
-        stats = _clean(snap, job, _Progress(job.project_id, field))
+        stats = _clean(snap, job, _Progress(job.project_id, field_name))
     except Exception as exc:
         log.exception("clean failed for %s", job.project_id)
         if job.preview:
@@ -147,8 +146,7 @@ def run_clean(job: CleanJob) -> None:
             return
         if job.preview:
             p.preview_status, p.preview_progress, p.preview_start = "done", 1.0, job.preview_start
-            # a finished preview that couldn't use Gemini carries the reason as a warning
-            p.preview_error = stats.engine if stats.engine.startswith("opencv fallback") else None
+            p.preview_error = stats.warning  # finished, but e.g. Gemini fell back to LaMa
         else:
             p.status, p.stage, p.progress = Status.DONE, None, 1.0
             p.output_ext = stats.ext
@@ -190,30 +188,69 @@ class _Stats:
     frames: int
     quality: float
     engine: str
+    warning: str | None
 
 
-def keyframe_plan(start: int, end: int, fps: float, model: str, flagged: list, gemini: bool) -> dict[int, str]:
-    """frame index -> tier ('balanced'|'studio') for frames that get a Gemini fill."""
-    if not gemini or end <= start:
+def keyframe_plan(start: int, end: int, fps: float, model: str, flagged: list, use_gemini: bool) -> dict[int, str]:
+    """frame index -> tier ('fast'|'balanced'|'studio') for frames that get a model fill."""
+    if end <= start:
         return {}
+
+    def engine(tier: str) -> str:
+        return "gemini" if tier != "fast" and use_gemini else "lama"
+
+    def step_for(tier: str, n: int) -> int:
+        e = engine(tier)
+        step = max(1, int(round(credits.KEYFRAME_INTERVAL[e][tier] * fps)))
+        cap = credits.MAX_KEYFRAMES[e][tier]
+        return int(np.ceil(n / cap)) if n / step > cap else step
+
     plan: dict[int, str] = {}
-    if model in credits.KEYFRAME_INTERVAL:
-        step = max(1, int(round(credits.KEYFRAME_INTERVAL[model] * fps)))
-        n = end - start
-        if n / step > credits.MAX_KEYFRAMES[model]:
-            step = int(np.ceil(n / credits.MAX_KEYFRAMES[model]))
-        for i in range(start, end, step):
-            plan[i] = model
-        plan[end - 1] = model
-    studio_step = max(1, int(round(credits.KEYFRAME_INTERVAL["studio"] * fps)))
+    for i in range(start, end, step_for(model, end - start)):
+        plan[i] = model
+    plan[end - 1] = model
     for a, b in flagged:
         a, b = max(start, int(a)), min(end, int(b) + 1)
         if a >= b:
             continue
-        for i in range(a, b, studio_step):
+        for i in range(a, b, step_for("studio", b - a)):
             plan[i] = "studio"
         plan[b - 1] = "studio"
     return plan
+
+
+@dataclass
+class _KeyframeStats:
+    gemini_ok: int = 0
+    lama: int = 0
+    fallback: int = 0  # keyframes meant for Gemini that LaMa had to fill
+    reasons: list[str] = field(default_factory=list)
+
+
+def _fill_keyframes(batch, plan, mask_at, composer, lama, gemini, stats: _KeyframeStats) -> None:
+    """Fill a batch of (idx, crop) keyframes; Gemini where configured, LaMa otherwise or as fallback."""
+    cfg = get_settings()
+    results: dict[int, np.ndarray | None] = {}
+    want_gemini = [(i, c) for i, c in batch if gemini and plan[i] != "fast"]
+    if want_gemini:
+        with ThreadPoolExecutor(max_workers=cfg.gemini_concurrency) as pool:
+            for (i, _), img in zip(want_gemini, pool.map(lambda ic: gemini[plan[ic[0]]].fill(ic[1], mask_at(ic[0])), want_gemini)):
+                results[i] = img
+                if img is not None:
+                    stats.gemini_ok += 1
+    for i, crop in batch:
+        img = results.get(i)
+        if img is None:
+            if i in results:
+                stats.fallback += 1
+            img = lama.fill(crop, mask_at(i))
+            stats.lama += 1
+        composer.add_keyframe(i, img)
+    if gemini:
+        for g in gemini.values():
+            reason = g.fatal_error or g.last_error
+            if reason and reason not in stats.reasons:
+                stats.reasons.append(reason)
 
 
 def _clean(s: _Snapshot, job: CleanJob, progress: _Progress) -> _Stats:
@@ -224,68 +261,76 @@ def _clean(s: _Snapshot, job: CleanJob, progress: _Progress) -> _Stats:
     settings = {**s.settings}
     model = settings.get("model", "balanced")
 
-    base_mask = cv2.imread(str(out_dir / "mask.png"), cv2.IMREAD_GRAYSCALE)
+    base_mask = im.load_mask(out_dir / "mask.png")
     if base_mask is None or base_mask.shape != (H, W) or not base_mask.any():
         raise RuntimeError("No watermark mask: run auto-detect or draw one first")
-    pad = int(settings.get("mask_padding", 6))
-    if pad > 0:
-        base_mask = cv2.dilate(base_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * pad + 1, 2 * pad + 1)))
+    base_mask = im.dilate(base_mask, int(settings.get("mask_padding", 6)))
     track = s.detection.get("track")
-    bx, by, bw, bh = cv2.boundingRect(base_mask)
+    bx, by, bw, bh = im.bounding_rect(base_mask)
     box = inpaint.context_box((bx, by, bw, bh), track, W, H)
     mask_crop = base_mask[box.y0 : box.y1, box.x0 : box.x1]
+
+    # region inside the crop that any (moving) mask position + feather can touch
+    rx, ry, rw, rh = im.bounding_rect(mask_crop)
+    if track:
+        dxs, dys = [t[0] for t in track], [t[1] for t in track]
+        rx, rw = rx + min(dxs), rw + max(dxs) - min(dxs)
+        ry, rh = ry + min(dys), rh + max(dys) - min(dys)
+    margin = 12
+    region = inpaint.Box(max(0, rx - margin), max(0, ry - margin), min(box.w, rx + rw + margin), min(box.h, ry + rh + margin))
 
     if job.preview:
         start = int(np.clip(round(job.preview_start * s.fps), 0, max(0, s.frame_count - 1)))
         end = min(s.frame_count, start + int(round(PREVIEW_SECONDS * s.fps)))
     else:
         start, end = 0, s.frame_count
+    seek = (start / s.fps, (end - start) / s.fps) if job.preview else (None, None)
 
     def mask_at(i: int) -> np.ndarray:
         if not track:
             return mask_crop
         dx, dy = track[min(i, len(track) - 1)]
-        return inpaint.shifted(mask_crop, dx, dy)
+        return im.shift(mask_crop, dx, dy)
 
-    # ---- pass A: Gemini keyframes
-    flagged = [] if job.preview else s.flagged
-    plan = keyframe_plan(start, end, s.fps, model, flagged, cfg.gemini_enabled)
-    keyframes: dict[int, np.ndarray] = {}
-    engine = "opencv"
-    if plan:
-        progress(0.0, "Generating keyframe fills with Gemini")
-        crops = media.read_frames_at(src, W, H, list(plan), crop=(box.x0, box.y0, box.w, box.h))
-        fillers = {
+    # ---- engines
+    lama = inpaint.LamaFiller.get(cfg.lama_model_path, cfg.lama_device, cfg.lama_max_side)
+    gemini = None
+    if cfg.use_gemini:
+        gemini = {
             "balanced": inpaint.GeminiFiller(cfg.gemini_api_key, cfg.gemini_image_model),
             "studio": inpaint.GeminiFiller(cfg.gemini_api_key, cfg.gemini_studio_model),
         }
-        done = 0
 
-        def fill_one(i: int):
-            return i, fillers[plan[i]].fill(crops[i], mask_at(i))
+    # ---- pass A: model-filled keyframes, streamed from a cropped decode
+    flagged = [] if job.preview else s.flagged
+    plan = keyframe_plan(start, end, s.fps, model, flagged, gemini is not None)
+    composer = inpaint.HybridInpainter((box.h, box.w), region, max(bw, bh) // 3 or 8, temporal=model != "fast")
+    kstats = _KeyframeStats()
+    progress(0.0, f"Inpainting {len(plan)} keyframes")
+    batch: list[tuple[int, np.ndarray]] = []
+    done = 0
+    try:
+        for k, crop in enumerate(media.iter_frames(src, W, H, start=seek[0], duration=seek[1], crop=(box.x0, box.y0, box.w, box.h))):
+            idx = start + k
+            if idx >= end:
+                break
+            if idx in plan:
+                batch.append((idx, crop.copy()))
+            if len(batch) >= KEYFRAME_BATCH:
+                _fill_keyframes(batch, plan, mask_at, composer, lama, gemini, kstats)
+                done += len(batch)
+                batch = []
+                progress(0.5 * done / max(1, len(plan)))
+        if batch:
+            _fill_keyframes(batch, plan, mask_at, composer, lama, gemini, kstats)
+    finally:
+        lama.release_cache()
 
-        with ThreadPoolExecutor(max_workers=cfg.gemini_concurrency) as pool:
-            for i, img in pool.map(fill_one, [i for i in plan if i in crops]):
-                done += 1
-                if img is not None:
-                    keyframes[i] = img
-                progress(0.4 * done / len(plan))
-        reason = next((f.fatal_error or f.last_error for f in fillers.values() if f.fatal_error or f.last_error), None)
-        if keyframes:
-            engine = f"gemini+temporal ({len(keyframes)}/{len(plan)} keyframes)"
-            if len(keyframes) < len(plan) and reason:
-                engine += f"; OpenCV for the rest: {reason}"
-        else:
-            engine = f"opencv fallback: {reason or 'Gemini unavailable'}"
-            log.warning("No usable Gemini keyframes for %s, falling back to OpenCV (%s)", s.id, reason)
-    elif model != "fast" and not cfg.gemini_enabled:
-        engine = "opencv fallback: GEMINI_API_KEY is not set"
-    pass_a = 0.4 if plan else 0.0
-
-    # ---- pass B: every frame
-    progress(pass_a, "Cleaning frames")
-    composer = inpaint.HybridInpainter(keyframes, (box.w, box.h), max(bw, bh) // 3 or 8, temporal=model != "fast")
-    container, codec_args = ("mp4", ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18"]) if job.preview else media.output_spec(s.ext, settings.get("format", "source"))
+    # ---- pass B: composite every frame and encode
+    progress(0.5, "Cleaning frames")
+    container, codec_args = (
+        ("mp4", ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18"]) if job.preview else media.output_spec(s.ext, settings.get("format", "source"))
+    )
     if job.preview or not settings.get("match_resolution", True):
         out_size = media.scaled_size(W, H, 1920)  # previews and "don't match" cap at 1080p
     else:
@@ -296,20 +341,14 @@ def _clean(s: _Snapshot, job: CleanJob, progress: _Progress) -> _Stats:
     writer = media.FrameWriter(
         tmp, width=W, height=H, fps=s.fps, container=container, codec_args=codec_args,
         audio_source=src if keep_audio else None, audio_codec=s.audio_codec,
-        start=start / s.fps if job.preview else None, duration=(end - start) / s.fps if job.preview else None,
-        out_size=out_size,
+        start=seek[0], duration=seek[1], out_size=out_size,
     )  # fmt: skip
 
     quality = _QualityMeter()
     n = max(1, end - start)
     frames = 0
     try:
-        stream = media.iter_frames(
-            src, W, H,
-            start=start / s.fps if job.preview else None,
-            duration=(end - start) / s.fps if job.preview else None,
-        )  # fmt: skip
-        for k, frame in enumerate(stream):
+        for k, frame in enumerate(media.iter_frames(src, W, H, start=seek[0], duration=seek[1])):
             idx = start + k
             if idx >= end:
                 break
@@ -322,7 +361,7 @@ def _clean(s: _Snapshot, job: CleanJob, progress: _Progress) -> _Stats:
             frame[box.y0 : box.y1, box.x0 : box.x1] = cleaned
             writer.write(frame)
             frames += 1
-            progress(pass_a + (0.98 - pass_a) * k / n)
+            progress(0.5 + 0.48 * k / n)
         writer.close()
     except Exception:
         writer.abort()
@@ -334,7 +373,22 @@ def _clean(s: _Snapshot, job: CleanJob, progress: _Progress) -> _Stats:
             old.unlink()
     shutil.move(tmp, final)
     progress(1.0)
-    return _Stats(container, out_size, final.stat().st_size, frames, quality.score(), engine)
+
+    engine, warning = _describe_engine(kstats, lama, gemini is not None)
+    return _Stats(container, out_size, final.stat().st_size, frames, quality.score(), engine, warning)
+
+
+def _describe_engine(k: _KeyframeStats, lama: inpaint.LamaFiller, used_gemini: bool) -> tuple[str, str | None]:
+    lama_label = f"LaMa on {lama.device.type.upper()}"
+    if not used_gemini or k.gemini_ok + k.fallback == 0:
+        return f"{lama_label} · {k.lama} keyframes + temporal fill", None
+    engine = f"Gemini · {k.gemini_ok} keyframes"
+    if k.lama:
+        engine += f", {lama_label} · {k.lama} keyframes"
+    if not k.fallback:
+        return engine + " + temporal fill", None
+    reason = "; ".join(k.reasons) or "Gemini output unusable"
+    return f"{engine} (fallback: {reason})", f"Gemini fell back to local LaMa for {k.fallback} keyframe(s): {reason}"
 
 
 class _QualityMeter:
@@ -344,26 +398,24 @@ class _QualityMeter:
         self.residuals: list[float] = []
         self.flicker_in: list[float] = []
         self.flicker_ring: list[float] = []
-        self._prev: tuple[np.ndarray, np.ndarray] | None = None
+        self._prev: np.ndarray | None = None
 
     def sample(self, before: np.ndarray, after: np.ndarray, mask: np.ndarray) -> None:
         if not mask.any():
             return
-        core = cv2.erode(mask, np.ones((3, 3), np.uint8)) > 0
-        g0 = cv2.cvtColor(before, cv2.COLOR_BGR2GRAY)
-        g1 = cv2.cvtColor(after, cv2.COLOR_BGR2GRAY)
-        e0 = cv2.Canny(g0, 40, 120) > 0
-        e1 = cv2.Canny(g1, 40, 120) > 0
+        core = im.erode(mask, 1) > 0
+        g0, g1 = im.gray(before), im.gray(after)
+        e0, e1 = im.edges(g0), im.edges(g1)
         src_edges = (e0 & core).sum()
         if src_edges > 20:
             self.residuals.append(float((e0 & e1 & core).sum()) / float(src_edges))
-        ring = (cv2.dilate(mask, np.ones((21, 21), np.uint8)) > 0) & (mask == 0)
-        if self._prev is not None and self._prev[1].shape == g1.shape:
-            d = np.abs(g1.astype(np.int16) - self._prev[1].astype(np.int16))
+        ring = (im.dilate(mask, 10) > 0) & (mask == 0)
+        if self._prev is not None and self._prev.shape == g1.shape:
+            d = np.abs(g1 - self._prev)
             self.flicker_in.append(float(d[mask > 0].mean()))
             if ring.any():
                 self.flicker_ring.append(float(d[ring].mean()))
-        self._prev = (g0, g1)
+        self._prev = g1
 
     def score(self) -> float:
         residual = float(np.mean(self.residuals)) if self.residuals else 0.0

@@ -72,6 +72,8 @@ export interface Account {
   credits_used: number
   credits_limit: number
   period_start: string
+  inpaint_engine: 'lama' | 'gemini'
+  lama_ready: boolean
   gemini_enabled: boolean
   gemini_model: string
   file_ttl_hours: number

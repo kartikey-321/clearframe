@@ -3,15 +3,16 @@
 Remove the visible Google Flow watermark from video clips you own. Clearframe finds the mark, cleans every frame and keeps the original audio.
 
 - **Frontend:** React 19, TypeScript, Vite and React Router (`frontend/`)
-- **Backend:** FastAPI, SQLAlchemy, PostgreSQL, OpenCV, ffmpeg and Google Gemini (`backend/`)
+- **Backend:** FastAPI, SQLAlchemy, PostgreSQL, ffmpeg, numpy/scipy/Pillow, and the inpainting engines: local LaMa (PyTorch) and optional Google Gemini (`backend/`). OpenCV is not used.
 
 ## How it works
 
 1. **Detect.** The detector samples frames and looks for edges that stay in the same place while the scene changes. It gives extra weight to the corners, because Flow usually puts the mark bottom-right. A second pass over every frame uses template matching to build the per-frame presence track (the blue bar in the editor), the motion offsets and an opacity estimate.
-2. **Inpaint.** Only a crop around the mark is processed, so even 4K clips stay light on memory.
-   - **Fast** uses OpenCV Telea inpainting on each frame.
-   - **Balanced / Studio** send a few keyframe crops to Gemini. The masked area is painted magenta, and Gemini is asked to fill it in. A sanity check rejects outputs that change anything outside the mask; those keyframes use OpenCV instead.
-   - For the frames in between, the blend takes texture from the nearest Gemini keyframes and lighting from the current frame. It also blends lightly with the previous frame's output to stop flicker.
+2. **Inpaint.** Only a crop around the mark is processed, so even 4K clips stay light on memory. The model fills *keyframes*:
+   - **Local LaMa** is the default. It's the big-lama model, running with PyTorch on the Apple GPU (MPS), at about 1.2 s per keyframe on an M2. Nothing leaves the machine.
+   - **Gemini** is optional, enabled with `INPAINT_ENGINE=gemini`, and used for Balanced and Studio. The masked area is painted magenta and Gemini fills it in. Outputs that change anything outside the mask are rejected, and those keyframes, along with any API errors, fall back to local LaMa.
+   - **Tiers:** Fast uses a keyframe every 1 s, Balanced every 0.5 s, and Studio every 0.25 s. With Gemini, Balanced and Studio use every 2 s and 0.75 s, to limit API cost.
+   - **Frames in between** take texture from the nearest model keyframes and lighting from the current frame. They also get a light temporal blend so they don't flicker.
 3. **Export.** Frames are piped back through ffmpeg, which re-encodes to the source format (or H.264 / HEVC). The audio stream is copied untouched whenever the container allows.
 
 Invisible provenance data such as SynthID is not touched. Media files are deleted 24 hours after processing finishes.
@@ -20,6 +21,7 @@ Invisible provenance data such as SynthID is not touched. Media files are delete
 
 ```bash
 brew install postgresql@16 uv ffmpeg node
+./scripts/download_models.sh   # local LaMa model, ~196 MB, checksum-verified
 ```
 
 On this machine Postgres runs on port **5433**, because port 5432 is taken by another server. The setup was:
@@ -44,7 +46,7 @@ cd ../frontend
 npm install
 ```
 
-`GEMINI_API_KEY` comes from [Google AI Studio](https://aistudio.google.com/apikey). Without a key, Balanced and Studio fall back to the local OpenCV fill, and the UI says so. You can change the image model with `GEMINI_IMAGE_MODEL` and `GEMINI_STUDIO_MODEL`.
+Inpainting works out of the box with the local LaMa model; no API key is needed. To use Gemini for Balanced and Studio, set `INPAINT_ENGINE=gemini` and a `GEMINI_API_KEY` from [Google AI Studio](https://aistudio.google.com/apikey). Gemini's image models need billing enabled, because the free-tier quota for them is 0.
 
 The tables are created automatically the first time the API starts.
 
@@ -70,7 +72,10 @@ cd frontend && npm run build && npm run lint
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `DATABASE_URL` | none | `postgresql+psycopg://USER@localhost:5433/clearframe` |
-| `GEMINI_API_KEY` | empty | Turns on Gemini fills for Balanced and Studio |
+| `INPAINT_ENGINE` | `lama` | `lama` (local) or `gemini` for Balanced/Studio; Fast always uses local LaMa |
+| `LAMA_DEVICE` | `auto` | `mps` (Apple GPU), `cpu`, or `auto` |
+| `LAMA_MAX_SIDE` | `768` | Crops larger than this are downscaled before going into LaMa |
+| `GEMINI_API_KEY` | empty | Needed only when `INPAINT_ENGINE=gemini` |
 | `GEMINI_IMAGE_MODEL` | `gemini-2.5-flash-image` | Model for Balanced |
 | `GEMINI_STUDIO_MODEL` | `gemini-2.5-flash-image` | Model for Studio and flagged-frame re-runs |
 | `MONTHLY_CREDIT_LIMIT` | `60` | Credits per calendar month (Fast 1, Balanced 2, Studio 5 per minute of video) |

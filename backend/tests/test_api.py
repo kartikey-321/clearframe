@@ -17,7 +17,7 @@ TEST_DB = os.environ.get("TEST_DATABASE_URL", "postgresql+psycopg://localhost:54
 @pytest.fixture(scope="module")
 def client(tmp_path_factory):
     storage = tmp_path_factory.mktemp("storage")
-    os.environ.update(DATABASE_URL=TEST_DB, GEMINI_API_KEY="", STORAGE_DIR=str(storage), MONTHLY_CREDIT_LIMIT="10")
+    os.environ.update(DATABASE_URL=TEST_DB, GEMINI_API_KEY="", INPAINT_ENGINE="lama", STORAGE_DIR=str(storage), MONTHLY_CREDIT_LIMIT="10")
 
     from sqlalchemy import create_engine, text
 
@@ -111,13 +111,16 @@ def test_full_flow(client, sample):
     assert client.get("/api/account").json()["credits_used"] == 0.05
 
     # manual mask replaces detection
-    import cv2
+    import io
+
     import numpy as np
+    from PIL import Image
 
     m = np.zeros((360, 640), np.uint8)
     m[300:340, 500:620] = 255
-    ok, png = cv2.imencode(".png", m)
-    p = client.put(f"/api/projects/{pid}/mask", files={"file": ("mask.png", png.tobytes(), "image/png")}).json()
+    buf = io.BytesIO()
+    Image.fromarray(m).save(buf, format="PNG")
+    p = client.put(f"/api/projects/{pid}/mask", files={"file": ("mask.png", buf.getvalue(), "image/png")}).json()
     assert p["detection"]["source"] == "manual" and p["detection"]["bbox"] == [500, 300, 120, 40]
 
     assert client.delete(f"/api/projects/{pid}").status_code == 204

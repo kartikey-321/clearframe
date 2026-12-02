@@ -353,10 +353,10 @@ function ResultPanel({ p, ttl }: { p: Project; ttl: number }) {
         </div>
       </div>
 
-      {done && p.engine?.startsWith('opencv fallback') && (
-        <div className="note">Gemini wasn't used, so this run used the local OpenCV fill. {p.engine.replace(/^opencv fallback: /, '')}.</div>
+      {done && p.engine?.includes('(fallback:') && (
+        <div className="note">Some keyframes couldn't use Gemini and were filled by local LaMa instead.</div>
       )}
-      {done && p.engine && !p.engine.startsWith('opencv fallback') && (
+      {done && p.engine && (
         <div className="caption">
           Engine: {p.engine}
           {p.flagged_ranges.length > 0 && ` · ${p.flagged_ranges.length} flagged span(s) re-run with Studio`}

@@ -20,6 +20,8 @@ def account(db: Annotated[Session, Depends(get_db)]):
         credits_used=credits.used(db),
         credits_limit=cfg.monthly_credit_limit,
         period_start=credits.period_start(),
+        inpaint_engine="gemini" if cfg.use_gemini else "lama",
+        lama_ready=cfg.lama_model_path.exists(),
         gemini_enabled=cfg.gemini_enabled,
         gemini_model=cfg.gemini_image_model,
         file_ttl_hours=cfg.file_ttl_hours,

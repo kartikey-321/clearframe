@@ -7,12 +7,13 @@ dependencies = [
     "fastapi>=0.165.0",
     "google-genai>=3.6.1",
     "numpy>=2.5.5",
-    "opencv-python-headless>=5.1.0.95",
     "pillow>=13.0.0",
     "psycopg[binary]>=3.3.9",
     "pydantic-settings>=2.16.3",
     "python-multipart>=0.0.34",
+    "scipy>=1.18.1",
     "sqlalchemy>=2",
+    "torch>=2.15.0",
     "uvicorn[standard]>=0.55.0",
 ]
 

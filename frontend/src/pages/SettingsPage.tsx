@@ -51,21 +51,37 @@ export default function SettingsPage() {
       <section className="card">
         <h2>AI engine</h2>
         <dl className="kv">
+          <dt>Inpainting</dt>
+          <dd>
+            {account == null ? '—' : account.inpaint_engine === 'gemini' ? (
+              <span className="pill pill-blue">Gemini for Balanced/Studio, local LaMa for Fast and fallback</span>
+            ) : (
+              <span className="pill pill-green">Local LaMa: runs on this Mac</span>
+            )}
+          </dd>
+          <dt>Local model</dt>
+          <dd>
+            {account == null ? '—' : account.lama_ready ? (
+              <>
+                <code>big-lama</code> ready
+              </>
+            ) : (
+              <span className="pill pill-red">Missing: run scripts/download_models.sh</span>
+            )}
+          </dd>
           <dt>Gemini</dt>
           <dd>
             {account == null ? '—' : account.gemini_enabled ? (
-              <span className="pill pill-green">Connected</span>
+              <>
+                Key set · <code>{account.gemini_model}</code>
+              </>
             ) : (
-              <span className="pill pill-amber">No API key: using local OpenCV fill</span>
+              'No API key'
             )}
           </dd>
-          <dt>Image model</dt>
+          <dt>Switch engine</dt>
           <dd>
-            <code>{account?.gemini_model ?? '—'}</code>
-          </dd>
-          <dt>Configure</dt>
-          <dd>
-            Set <code>GEMINI_API_KEY</code> in <code>backend/.env</code> and restart the API.
+            Set <code>INPAINT_ENGINE=lama</code> or <code>gemini</code> in <code>backend/.env</code> and restart the API.
           </dd>
         </dl>
       </section>

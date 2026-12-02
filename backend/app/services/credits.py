@@ -1,4 +1,4 @@
-"""Monthly credit accounting for the single local user."""
+"""Monthly credit accounting and tier definitions for the single local user."""
 
 from __future__ import annotations
 
@@ -11,8 +11,28 @@ from ..config import get_settings
 from ..models import UsageEvent
 
 RATES = {"fast": 1.0, "balanced": 2.0, "studio": 5.0}  # credits per minute of video
-KEYFRAME_INTERVAL = {"balanced": 2.0, "studio": 0.75}  # seconds between Gemini keyframes
-MAX_KEYFRAMES = {"balanced": 24, "studio": 48}
+
+# Seconds between model-filled keyframes, and a cap per job, per engine.
+# Local LaMa is cheap enough to run densely; Gemini is rate-limited and billed per image.
+KEYFRAME_INTERVAL = {
+    "lama": {"fast": 1.0, "balanced": 0.5, "studio": 0.25},
+    "gemini": {"fast": 1.0, "balanced": 2.0, "studio": 0.75},
+}
+MAX_KEYFRAMES = {
+    "lama": {"fast": 60, "balanced": 120, "studio": 240},
+    "gemini": {"fast": 60, "balanced": 24, "studio": 48},
+}
+LAMA_SECONDS = 1.2  # per keyframe crop on Apple-silicon GPU (MPS); ~5x slower on CPU
+GEMINI_SECONDS = 8.0
+
+
+def engine_for(model: str) -> str:
+    """Fast is always local; Balanced/Studio follow INPAINT_ENGINE (gemini only if a key is set)."""
+    return "gemini" if model != "fast" and get_settings().use_gemini else "lama"
+
+
+def keyframe_count(duration: float, model: str, engine: str) -> int:
+    return min(MAX_KEYFRAMES[engine][model], int(duration / KEYFRAME_INTERVAL[engine][model]) + 2)
 
 
 def period_start(now: datetime | None = None) -> datetime:
@@ -33,15 +53,16 @@ def cost(duration_s: float, model: str) -> float:
     return round(duration_s / 60.0 * RATES.get(model, RATES["balanced"]), 2)
 
 
-def estimate_seconds(width: int, height: int, frame_count: int, duration: float, model: str, gemini: bool) -> int:
-    """Very rough wall-clock estimate on an Apple-silicon laptop."""
-    megapixels = width * height / 1e6
-    per_frame = 0.012 * megapixels + 0.02  # decode + inpaint crop + encode
-    seconds = frame_count * per_frame
-    if model != "fast" and gemini:
-        keys = min(MAX_KEYFRAMES[model], int(duration / KEYFRAME_INTERVAL[model]) + 2)
-        seconds += keys * 8 / max(1, get_settings().gemini_concurrency)
-    return max(3, int(round(seconds)))
+def estimate_seconds(width: int, height: int, frame_count: int, duration: float, model: str) -> int:
+    """Rough wall-clock estimate on an Apple-silicon laptop."""
+    engine = engine_for(model)
+    per_frame = 0.03 * (width * height / 1e6) + 0.03  # decode + composite + encode (measured on M2)
+    keys = keyframe_count(duration, model, engine)
+    if engine == "gemini":
+        model_time = keys * GEMINI_SECONDS / max(1, get_settings().gemini_concurrency)
+    else:
+        model_time = keys * LAMA_SECONDS
+    return max(3, int(round(frame_count * per_frame + model_time)))
 
 
 def charge(db: Session, project_id: str, credits: float, note: str) -> None:

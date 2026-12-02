@@ -87,6 +87,8 @@ class AccountOut(BaseModel):
     credits_used: float
     credits_limit: float
     period_start: datetime
+    inpaint_engine: str  # "lama" | "gemini" (what Balanced/Studio actually use)
+    lama_ready: bool
     gemini_enabled: bool
     gemini_model: str
     file_ttl_hours: int

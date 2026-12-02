@@ -104,8 +104,9 @@ def iter_frames(
     start: float | None = None,
     duration: float | None = None,
     select_every: int = 1,
+    crop: tuple[int, int, int, int] | None = None,
 ) -> Iterator[np.ndarray]:
-    """Stream decoded frames (BGR uint8, or gray) scaled to width x height."""
+    """Stream decoded frames (RGB uint8, or gray) scaled to width x height, optionally cropped to (x, y, w, h)."""
     cmd = [FFMPEG, "-v", "error", "-nostdin"]
     if start:
         cmd += ["-ss", f"{start:.3f}"]
@@ -116,8 +117,11 @@ def iter_frames(
     if select_every > 1:
         filters.append(f"select=not(mod(n\\,{select_every}))")
     filters.append(f"scale={width}:{height}:flags=area")
+    if crop:
+        cx, cy, width, height = crop
+        filters.append(f"crop={width}:{height}:{cx}:{cy}")
     cmd += ["-vf", ",".join(filters), "-fps_mode", "passthrough", "-an"]
-    cmd += ["-f", "rawvideo", "-pix_fmt", "gray" if gray else "bgr24", "pipe:1"]
+    cmd += ["-f", "rawvideo", "-pix_fmt", "gray" if gray else "rgb24", "pipe:1"]
 
     channels = 1 if gray else 3
     frame_bytes = width * height * channels
@@ -139,7 +143,7 @@ def iter_frames(
 def read_frames_at(
     path: Path, width: int, height: int, indices: list[int], crop: tuple[int, int, int, int] | None = None
 ) -> dict[int, np.ndarray]:
-    """Decode only the given frame indices (BGR), optionally cropped to (x, y, w, h)."""
+    """Decode only the given frame indices (RGB), optionally cropped to (x, y, w, h)."""
     if not indices:
         return {}
     wanted = sorted(set(indices))
@@ -151,7 +155,7 @@ def read_frames_at(
     cmd = [
         FFMPEG, "-v", "error", "-nostdin", "-i", str(path),
         "-vf", vf,
-        "-fps_mode", "passthrough", "-an", "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1",
+        "-fps_mode", "passthrough", "-an", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
     ]  # fmt: skip
     proc = _run(cmd)
     frame_bytes = width * height * 3
@@ -189,7 +193,7 @@ def output_spec(source_ext: str, fmt: str) -> tuple[str, list[str]]:
 
 
 class FrameWriter:
-    """Pipe raw BGR frames into ffmpeg, muxing the source audio stream back in."""
+    """Pipe raw RGB frames into ffmpeg, muxing the source audio stream back in."""
 
     def __init__(
         self,
@@ -207,7 +211,7 @@ class FrameWriter:
         out_size: tuple[int, int] | None = None,
     ):
         cmd = [FFMPEG, "-v", "error", "-y", "-nostdin",
-               "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{width}x{height}", "-r", f"{fps}", "-i", "pipe:0"]  # fmt: skip
+               "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}", "-r", f"{fps}", "-i", "pipe:0"]  # fmt: skip
         if audio_source is not None:
             if start:
                 cmd += ["-ss", f"{start:.3f}"]

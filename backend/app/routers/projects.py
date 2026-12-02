@@ -5,7 +5,6 @@ import uuid
 from pathlib import Path
 from typing import Annotated
 
-import cv2
 import numpy as np
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
@@ -16,7 +15,7 @@ from ..config import get_settings
 from ..db import get_db
 from ..models import DEFAULT_SETTINGS, Project, Status
 from ..schemas import FlagIn, PreviewIn, ProjectOut, SettingsIn
-from ..services import credits, detect, media, pipeline
+from ..services import credits, detect, imaging, media, pipeline
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
 
@@ -29,7 +28,6 @@ DB = Annotated[Session, Depends(get_db)]
 
 
 def to_out(p: Project) -> ProjectOut:
-    cfg = get_settings()
     model = (p.settings or {}).get("model", "balanced")
     det = dict(p.detection) if p.detection else None
     if det:
@@ -40,7 +38,7 @@ def to_out(p: Project) -> ProjectOut:
         has_proxy=(pipeline.project_dir(p.id) / "proxy.mp4").exists(),
         estimate={
             "credits": credits.cost(p.duration, model),
-            "seconds": credits.estimate_seconds(p.width, p.height, p.frame_count, p.duration, model, cfg.gemini_enabled),
+            "seconds": credits.estimate_seconds(p.width, p.height, p.frame_count, p.duration, model),
         },
     )
 
@@ -173,17 +171,13 @@ async def put_mask(project_id: str, db: DB, file: UploadFile = File(...)):
     require_files(p)
     if p.status in BUSY:
         raise HTTPException(409, "Project is busy")
-    data = np.frombuffer(await file.read(), np.uint8)
-    img = cv2.imdecode(data, cv2.IMREAD_UNCHANGED)
+    img = imaging.decode_mask_png(await file.read())
     if img is None:
         raise HTTPException(422, "Mask must be a PNG image")
-    if img.ndim == 3:
-        # accept RGBA overlays (alpha) or RGB/gray (brightness)
-        img = img[..., 3] if img.shape[2] == 4 else cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     if img.shape != (p.height, p.width):
-        img = cv2.resize(img, (p.width, p.height), interpolation=cv2.INTER_NEAREST)
-    mask = np.where(img > 127, 255, 0).astype(np.uint8)
-    cv2.imwrite(str(pipeline.project_dir(p.id) / "mask.png"), mask)
+        img = imaging.resize(img, p.width, p.height, nearest=True)
+    mask = imaging.to_mask(img)
+    imaging.save_mask(pipeline.project_dir(p.id) / "mask.png", mask)
     p.detection = detect.info_from_manual_mask(mask, p.detection, p.width, p.height)
     if p.status in (Status.READY, Status.NEEDS_REVIEW, Status.FAILED, Status.UPLOADED):
         p.status = Status.READY if mask.any() else Status.NEEDS_REVIEW

@@ -11,6 +11,13 @@ class Settings(BaseSettings):
 
     database_url: str = "postgresql+psycopg://localhost:5433/clearframe"
 
+    # Inpainting engine for Balanced/Studio: "lama" (local, default) or "gemini" (API).
+    # Fast always uses local LaMa; Gemini failures fall back to LaMa.
+    inpaint_engine: str = "lama"
+    lama_model_path: Path = BACKEND_DIR / "models" / "big-lama.pt"
+    lama_device: str = "auto"  # auto | mps | cpu
+    lama_max_side: int = 768
+
     gemini_api_key: str = ""
     gemini_image_model: str = "gemini-2.5-flash-image"
     gemini_studio_model: str = "gemini-2.5-flash-image"
@@ -25,6 +32,10 @@ class Settings(BaseSettings):
     @property
     def gemini_enabled(self) -> bool:
         return bool(self.gemini_api_key.strip())
+
+    @property
+    def use_gemini(self) -> bool:
+        return self.inpaint_engine.strip().lower() == "gemini" and self.gemini_enabled
 
     @property
     def projects_dir(self) -> Path:
