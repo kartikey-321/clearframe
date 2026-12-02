@@ -63,13 +63,8 @@ def wait_for(client, pid, pred, timeout=120):
 
 
 def test_full_flow(client, sample):
-    # rights checkbox is enforced
     with sample.open("rb") as fh:
         r = client.post("/api/projects", files={"file": ("clip.mp4", fh, "video/mp4")})
-    assert r.status_code == 400
-
-    with sample.open("rb") as fh:
-        r = client.post("/api/projects", files={"file": ("clip.mp4", fh, "video/mp4")}, data={"rights_confirmed": "true"})
     assert r.status_code == 201, r.text
     pid = r.json()["id"]
 
@@ -129,7 +124,7 @@ def test_full_flow(client, sample):
 
 def test_insufficient_credits(client, sample):
     with sample.open("rb") as fh:
-        pid = client.post("/api/projects", files={"file": ("c.mp4", fh, "video/mp4")}, data={"rights_confirmed": "true"}).json()["id"]
+        pid = client.post("/api/projects", files={"file": ("c.mp4", fh, "video/mp4")}).json()["id"]
     wait_for(client, pid, lambda p: p["status"] in ("ready", "needs_review"))
     from app.config import get_settings
 
@@ -139,3 +134,45 @@ def test_insufficient_credits(client, sample):
         assert r.status_code == 402
     finally:
         get_settings().monthly_credit_limit = 10
+
+
+def test_import_from_link(client, sample, monkeypatch):
+    import http.server
+    import threading
+
+    from app.services import fetch
+
+    handler = lambda *a, **k: http.server.SimpleHTTPRequestHandler(*a, directory=str(sample.parent), **k)  # noqa: E731
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_port}/{sample.name}"
+    try:
+        # local addresses are refused by default (no reaching into this machine / LAN)
+        r = client.post("/api/projects/from-url", json={"url": url})
+        assert r.status_code == 400 and "private" in r.json()["detail"]
+
+        monkeypatch.setattr(fetch, "_check_host", lambda u: None)  # allow the local test server
+        r = client.post("/api/projects/from-url", json={"url": url})
+        assert r.status_code == 201, r.text
+        p = r.json()
+        assert p["filename"] == "clip.mp4" and p["ext"] == "mp4" and p["frame_count"] == 72
+        p = wait_for(client, p["id"], lambda p: p["status"] in ("ready", "needs_review", "failed"))
+        assert p["status"] == "ready"
+
+        r = client.post("/api/projects/from-url", json={"url": url.replace("clip.mp4", "missing.mp4")})
+        assert r.status_code == 400 and "404" in r.json()["detail"]
+    finally:
+        server.shutdown()
+
+
+def test_link_normalization_and_scheme():
+    from app.services import fetch
+
+    assert fetch.normalize("https://drive.google.com/file/d/AbC_123/view?usp=sharing") == (
+        "https://drive.usercontent.google.com/download?id=AbC_123&export=download&confirm=t"
+    )
+    assert fetch.normalize(" https://example.com/a.mp4 ") == "https://example.com/a.mp4"
+    with pytest.raises(fetch.FetchError):
+        fetch._check_host("file:///etc/passwd")
+    with pytest.raises(fetch.FetchError):
+        fetch._check_host("http://169.254.169.254/latest/meta-data")

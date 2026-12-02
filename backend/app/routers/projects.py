@@ -6,7 +6,9 @@ from pathlib import Path
 from typing import Annotated
 
 import numpy as np
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+import httpx
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -14,8 +16,8 @@ from sqlalchemy.orm import Session
 from ..config import get_settings
 from ..db import get_db
 from ..models import DEFAULT_SETTINGS, Project, Status
-from ..schemas import FlagIn, PreviewIn, ProjectOut, SettingsIn
-from ..services import credits, detect, imaging, media, pipeline
+from ..schemas import FlagIn, LinkIn, PreviewIn, ProjectOut, SettingsIn
+from ..services import credits, detect, fetch, imaging, media, pipeline
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
 
@@ -65,9 +67,7 @@ def list_projects(db: DB, limit: int = 50, status: str | None = None):
 
 
 @router.post("", response_model=ProjectOut, status_code=201)
-async def upload(db: DB, file: UploadFile = File(...), rights_confirmed: bool = Form(False)):
-    if not rights_confirmed:
-        raise HTTPException(400, "Please confirm you own this video or have the rights to edit it")
+async def upload(db: DB, file: UploadFile = File(...)):
     name = Path(file.filename or "video").name
     ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
     if ext not in ALLOWED_EXT:
@@ -86,8 +86,36 @@ async def upload(db: DB, file: UploadFile = File(...), rights_confirmed: bool = 
                 if size > cfg.max_upload_bytes:
                     raise HTTPException(413, f"File is larger than {cfg.max_upload_mb} MB")
                 fh.write(chunk)
+    except HTTPException:
+        shutil.rmtree(out_dir, ignore_errors=True)
+        raise
+    return await _create_project(db, pid, dest, name, ext, size)
+
+
+@router.post("/from-url", response_model=ProjectOut, status_code=201)
+async def import_link(db: DB, body: LinkIn):
+    """Download a video from a direct link (or public Google Drive link) and start detection."""
+    cfg = get_settings()
+    pid = str(uuid.uuid4())
+    out_dir = pipeline.project_dir(pid)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        dest, name, ext, size = await fetch.download(body.url, out_dir, cfg.max_upload_bytes)
+    except fetch.FetchError as exc:
+        shutil.rmtree(out_dir, ignore_errors=True)
+        raise HTTPException(exc.status, exc.message) from exc
+    except httpx.HTTPError as exc:
+        shutil.rmtree(out_dir, ignore_errors=True)
+        raise HTTPException(400, f"Couldn't download the video: {exc.__class__.__name__}") from exc
+    return await _create_project(db, pid, dest, name, ext, size)
+
+
+async def _create_project(db: Session, pid: str, dest: Path, name: str, ext: str, size: int) -> ProjectOut:
+    """Validate a saved source file, create the project row and queue detection."""
+    out_dir = dest.parent
+    try:
         try:
-            info = media.probe(dest)
+            info = await run_in_threadpool(media.probe, dest)
         except media.MediaError as exc:
             raise HTTPException(422, f"Could not read this video: {exc}") from exc
         if info.width * info.height > MAX_PIXELS:
@@ -99,7 +127,7 @@ async def upload(db: DB, file: UploadFile = File(...), rights_confirmed: bool = 
         raise
 
     p = Project(
-        id=pid, filename=name, ext=ext, status=Status.UPLOADED, stage="Queued for detection",
+        id=pid, filename=name[:255], ext=ext, status=Status.UPLOADED, stage="Queued for detection",
         width=info.width, height=info.height, fps=info.fps, duration=info.duration,
         frame_count=info.frame_count, has_audio=info.has_audio, audio_codec=info.audio_codec,
         video_codec=info.video_codec, size_bytes=size, settings=dict(DEFAULT_SETTINGS),

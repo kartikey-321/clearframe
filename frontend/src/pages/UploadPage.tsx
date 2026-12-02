@@ -1,7 +1,7 @@
-import { Bell, Upload } from 'lucide-react'
-import { useRef, useState, type DragEvent } from 'react'
+import { Bell, Link2, Upload } from 'lucide-react'
+import { useRef, useState, type DragEvent, type FormEvent } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
-import { Progress } from '../components/common'
+import { Progress, Spinner } from '../components/common'
 import ProjectsTable from '../components/ProjectsTable'
 import { api } from '../lib/api'
 import { bytes } from '../lib/format'
@@ -35,7 +35,9 @@ export default function UploadPage() {
   const { projects } = useProjects(5)
   const input = useRef<HTMLInputElement>(null)
   const abortRef = useRef<() => void>(() => {})
-  const [rights, setRights] = useState(false)
+  const [linkMode, setLinkMode] = useState(false)
+  const [link, setLink] = useState('')
+  const [importing, setImporting] = useState(false)
   const [drag, setDrag] = useState(false)
   const [upload, setUpload] = useState<{ name: string; size: number; progress: number } | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -44,7 +46,6 @@ export default function UploadPage() {
 
   async function start(file: File) {
     setError(null)
-    if (!rights) return setError('Please confirm you own this video or have the rights to edit it.')
     if (!EXT.test(file.name)) return setError('Only MP4, MOV or WebM files are supported.')
     if (file.size > maxBytes) return setError(`That file is ${bytes(file.size)}; the limit is ${bytes(maxBytes)}.`)
 
@@ -60,11 +61,26 @@ export default function UploadPage() {
     }
   }
 
+  async function importLink(e: FormEvent) {
+    e.preventDefault()
+    const url = link.trim()
+    if (!/^https?:\/\//i.test(url)) return setError('Paste a full link starting with http:// or https://')
+    setError(null)
+    setImporting(true)
+    try {
+      const project = await api.importLink(url)
+      navigate(`/projects/${project.id}`)
+    } catch (err) {
+      setError((err as Error).message)
+      setImporting(false)
+    }
+  }
+
   function onDrop(e: DragEvent) {
     e.preventDefault()
     setDrag(false)
     const file = e.dataTransfer.files[0]
-    if (file && !upload) start(file)
+    if (file && !upload && !importing) start(file)
   }
 
   return (
@@ -113,22 +129,56 @@ export default function UploadPage() {
               </button>
             )}
           </>
+        ) : importing ? (
+          <>
+            <h2>Importing from link</h2>
+            <p className="hint" style={{ maxWidth: 520, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              {link.trim()}
+            </p>
+            <div className="upload-progress" style={{ display: 'flex', justifyContent: 'center', gap: 10, color: 'var(--text-2)' }}>
+              <Spinner /> Downloading the video…
+            </div>
+          </>
         ) : (
           <>
             <h2>Drop your video here</h2>
             <p className="hint">MP4, MOV or WebM · up to 4K · max {bytes(maxBytes)}</p>
-            <div className="actions">
-              <button className="btn btn-primary btn-lg" onClick={() => input.current?.click()}>
-                Choose file
-              </button>
-              <button className="btn btn-lg" disabled title="Coming soon">
-                Paste a link
-              </button>
-            </div>
-            <label className="checkbox">
-              <input type="checkbox" checked={rights} onChange={(e) => setRights(e.target.checked)} />I own this video
-              or have the rights to edit it
-            </label>
+            {linkMode ? (
+              <form className="link-form" onSubmit={importLink}>
+                <Link2 size={17} className="link-icon" />
+                <input
+                  className="link-input"
+                  type="url"
+                  autoFocus
+                  placeholder="https://… direct video link or public Google Drive link"
+                  value={link}
+                  onChange={(e) => setLink(e.target.value)}
+                  aria-label="Video link"
+                />
+                <button className="btn btn-primary" type="submit" disabled={!link.trim()}>
+                  Import
+                </button>
+                <button
+                  className="btn"
+                  type="button"
+                  onClick={() => {
+                    setLinkMode(false)
+                    setError(null)
+                  }}
+                >
+                  Cancel
+                </button>
+              </form>
+            ) : (
+              <div className="actions">
+                <button className="btn btn-primary btn-lg" onClick={() => input.current?.click()}>
+                  Choose file
+                </button>
+                <button className="btn btn-lg" onClick={() => setLinkMode(true)}>
+                  Paste a link
+                </button>
+              </div>
+            )}
           </>
         )}
         {error && <div className="error-text">{error}</div>}

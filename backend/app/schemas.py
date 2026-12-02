@@ -74,6 +74,10 @@ class ProjectOut(BaseModel):
     expires_at: datetime
 
 
+class LinkIn(BaseModel):
+    url: str = Field(min_length=8, max_length=2048)
+
+
 class PreviewIn(BaseModel):
     start: float = Field(ge=0)
 

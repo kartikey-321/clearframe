@@ -87,6 +87,20 @@ def probe(path: Path) -> VideoInfo:
     )
 
 
+def container_ext(path: Path) -> str | None:
+    """Guess mp4 / mov / webm from the container, for downloads without a usable name or type."""
+    try:
+        proc = _run([FFPROBE, "-v", "error", "-show_entries", "format=format_name", "-of", "json", str(path)])
+    except MediaError:
+        return None
+    fmt = json.loads(proc.stdout).get("format", {}).get("format_name", "")
+    if "webm" in fmt or "matroska" in fmt:
+        return "webm"
+    if "mp4" in fmt or "mov" in fmt:
+        return "mp4"
+    return None
+
+
 def _rotation(stream: dict) -> int:
     for side in stream.get("side_data_list", []) or []:
         if "rotation" in side:

@@ -131,6 +131,7 @@ export const api = {
   process: (id: string) => request<Project>(`/api/projects/${id}/process`, { method: 'POST' }),
   flag: (id: string, start: number, end: number) =>
     request<Project>(`/api/projects/${id}/flag`, { method: 'POST', ...json({ start, end }) }),
+  importLink: (url: string) => request<Project>('/api/projects/from-url', { method: 'POST', ...json({ url }) }),
   remove: (id: string) => request<void>(`/api/projects/${id}`, { method: 'DELETE' }),
   saveMask: (id: string, png: Blob) => {
     const form = new FormData()
@@ -153,7 +154,6 @@ export const api = {
       xhr.onabort = () => reject(new ApiError(0, 'Upload cancelled'))
       const form = new FormData()
       form.append('file', file)
-      form.append('rights_confirmed', 'true')
       xhr.send(form)
     })
     return { promise, abort: () => xhr.abort() }

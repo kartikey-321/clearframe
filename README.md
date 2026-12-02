@@ -85,14 +85,16 @@ cd frontend && npm run build && npm run lint
 ## Scope notes
 
 - Single local user, with no login. Credits are tracked in Postgres.
-- These features appear in the UI but are disabled: "Paste a link", "Copy link", "Save to Drive" and the "Other formats" exports. The H.264 / HEVC choice in the editor's **Format** menu does work.
+- **Paste a link** imports a direct video link (`…/clip.mp4`) or a public Google Drive share link. Links that need a sign-in, such as Google Flow project pages, can't be fetched, so download the clip and upload it instead. The importer refuses addresses on this machine or the local network.
+- These features appear in the UI but are disabled: "Copy link", "Save to Drive" and the "Other formats" exports. The H.264 / HEVC choice in the editor's **Format** menu does work.
 - Jobs run one at a time on a background thread. A job interrupted by a server restart is marked failed, and its credits are refunded.
 
 ## API
 
 | Method | Path | |
 | --- | --- | --- |
-| `POST` | `/api/projects` | Upload a video (multipart `file`, `rights_confirmed=true`), then detection starts |
+| `POST` | `/api/projects` | Upload a video (multipart `file`), then detection starts |
+| `POST` | `/api/projects/from-url` | Import from a link (`{"url": …}`), then detection starts |
 | `GET` | `/api/projects` / `/api/projects/{id}` | List or read projects (poll this for progress) |
 | `PATCH` | `/api/projects/{id}/settings` | Change model, mask padding, audio, resolution or format |
 | `POST` | `/api/projects/{id}/detect` | Re-run auto-detect |
