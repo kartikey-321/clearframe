@@ -7,7 +7,7 @@ from typing import Annotated
 
 import numpy as np
 import httpx
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from sqlalchemy import select
@@ -16,8 +16,8 @@ from sqlalchemy.orm import Session
 from ..config import get_settings
 from ..db import get_db
 from ..models import DEFAULT_SETTINGS, Project, Status
-from ..schemas import FlagIn, LinkIn, PreviewIn, ProjectOut, SettingsIn
-from ..services import credits, detect, fetch, imaging, media, pipeline
+from ..schemas import Enhance, ExportOption, FlagIn, LinkIn, PreviewIn, ProjectOut, SettingsIn
+from ..services import credits, detect, enhance, fetch, imaging, media, pipeline
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
 
@@ -29,21 +29,56 @@ MIME = {"mp4": "video/mp4", "mov": "video/mp4", "webm": "video/webm"}  # mov ser
 DB = Annotated[Session, Depends(get_db)]
 
 
+def job_cost(p: Project) -> tuple[float, float, tuple[int, int] | None]:
+    """(clean credits, upscale credits, upscale target) for the project's current settings."""
+    s = p.settings or {}
+    res = s.get("enhance", "original")
+    target = enhance.target_size(p.width, p.height, res)
+    return credits.cost(p.duration, s.get("model", "balanced")), credits.upscale_cost(p.duration, target, res), target
+
+
+def exports(p: Project) -> list[ExportOption]:
+    """Smaller versions of an upscaled result: 'Original' (cleaned, no upscale) and 720p from 1080p."""
+    if p.status != Status.DONE or not p.output_ext or not p.output_width:
+        return []
+    ow, oh = p.output_width, p.output_height or 0
+    if ow * oh <= p.width * p.height:
+        return []
+    d = pipeline.project_dir(p.id)
+    opts = []
+    for res in ("720p",):
+        t = enhance.target_size(p.width, p.height, res)
+        if t and t[0] * t[1] < ow * oh:
+            opts.append(ExportOption(key=res, label=f"{res.replace('p', 'p HD')} · {t[0]}×{t[1]}", width=t[0], height=t[1],
+                                     ready=(d / f"export_{res}.{p.output_ext}").exists()))  # fmt: skip
+    if (d / f"output_original.{p.output_ext}").exists():
+        opts.append(ExportOption(key="original", label=f"Original · {p.width}×{p.height}, no upscale", width=p.width, height=p.height, ready=True))
+    return opts
+
+
 def to_out(p: Project) -> ProjectOut:
-    model = (p.settings or {}).get("model", "balanced")
+    s = p.settings or {}
+    model = s.get("model", "balanced")
     det = dict(p.detection) if p.detection else None
     if det:
         det.pop("track", None)
         det.pop("sparkle", None)
+    clean_cr, up_cr, target = job_cost(p)
     return ProjectOut(
-        **{k: getattr(p, k) for k in ProjectOut.model_fields if hasattr(p, k) and k not in {"detection", "estimate", "has_proxy"}},
+        **{k: getattr(p, k) for k in ProjectOut.model_fields if hasattr(p, k) and k not in {"detection", "estimate", "has_proxy", "exports"}},
         detection=det,
         has_proxy=(pipeline.project_dir(p.id) / "proxy.mp4").exists(),
         estimate={
-            "credits": credits.cost(p.duration, model),
+            "credits": round(clean_cr + up_cr, 2),
+            "clean_credits": clean_cr,
+            "upscale_credits": up_cr,
+            "target_width": target[0] if target else None,
+            "target_height": target[1] if target else None,
             "seconds": credits.estimate_seconds(p.width, p.height, p.frame_count, p.duration, model,
-                                                exact=bool(det and det.get("method") == "exact")),  # fmt: skip
+                                                exact=bool(det and det.get("method") == "exact"),
+                                                target=target, faces=bool(s.get("restore_faces", True))),  # fmt: skip
         },
+        exports=exports(p),
     )
 
 
@@ -69,7 +104,7 @@ def list_projects(db: DB, limit: int = 50, status: str | None = None):
 
 
 @router.post("", response_model=ProjectOut, status_code=201)
-async def upload(db: DB, file: UploadFile = File(...)):
+async def upload(db: DB, file: UploadFile = File(...), enhance_to: Annotated[Enhance | None, Form(alias="enhance")] = None):
     name = Path(file.filename or "video").name
     ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
     if ext not in ALLOWED_EXT:
@@ -91,7 +126,7 @@ async def upload(db: DB, file: UploadFile = File(...)):
     except HTTPException:
         shutil.rmtree(out_dir, ignore_errors=True)
         raise
-    return await _create_project(db, pid, dest, name, ext, size)
+    return await _create_project(db, pid, dest, name, ext, size, enhance_to)
 
 
 @router.post("/from-url", response_model=ProjectOut, status_code=201)
@@ -109,10 +144,10 @@ async def import_link(db: DB, body: LinkIn):
     except httpx.HTTPError as exc:
         shutil.rmtree(out_dir, ignore_errors=True)
         raise HTTPException(400, f"Couldn't download the video: {exc.__class__.__name__}") from exc
-    return await _create_project(db, pid, dest, name, ext, size)
+    return await _create_project(db, pid, dest, name, ext, size, body.enhance)
 
 
-async def _create_project(db: Session, pid: str, dest: Path, name: str, ext: str, size: int) -> ProjectOut:
+async def _create_project(db: Session, pid: str, dest: Path, name: str, ext: str, size: int, enhance_to: str | None = None) -> ProjectOut:
     """Validate a saved source file, create the project row and queue detection."""
     out_dir = dest.parent
     try:
@@ -132,7 +167,7 @@ async def _create_project(db: Session, pid: str, dest: Path, name: str, ext: str
         id=pid, filename=name[:255], ext=ext, status=Status.UPLOADED, stage="Queued for detection",
         width=info.width, height=info.height, fps=info.fps, duration=info.duration,
         frame_count=info.frame_count, has_audio=info.has_audio, audio_codec=info.audio_codec,
-        video_codec=info.video_codec, size_bytes=size, settings=dict(DEFAULT_SETTINGS),
+        video_codec=info.video_codec, size_bytes=size, settings={**DEFAULT_SETTINGS, "enhance": enhance_to or "original"},
     )  # fmt: skip
     db.add(p)
     db.commit()
@@ -240,11 +275,18 @@ def process(project_id: str, db: DB):
         raise HTTPException(409, "Project is busy")
     if not p.detection:
         raise HTTPException(409, "Run detection first")
-    model = (p.settings or {}).get("model", "balanced")
-    cost = credits.cost(p.duration, model)
+    s = p.settings or {}
+    model = s.get("model", "balanced")
+    clean_cr, up_cr, target = job_cost(p)
+    if target is not None:
+        cfg = get_settings()
+        if not enhance.models_present(cfg.models_dir):
+            raise HTTPException(409, "The upscaling model isn't installed. Run scripts/download_models.sh and restart the API")
+    cost = round(clean_cr + up_cr, 2)
     if credits.remaining(db) < cost:
         raise HTTPException(402, f"Not enough credits: this needs {cost} and you have {credits.remaining(db)} left this month")
-    credits.charge(db, p.id, cost, f"{model} · {p.filename}")
+    note = f"{model} + upscale to {s.get('enhance')}" if target else model
+    credits.charge(db, p.id, cost, f"{note} · {p.filename}")
     p.credits_charged = cost
     p.flagged_ranges = []
     p.status, p.stage, p.progress, p.error = Status.PROCESSING, "Queued", 0.0, None
@@ -300,6 +342,39 @@ def output(project_id: str, db: DB, download: bool = False):
     path = pipeline.project_dir(p.id) / f"output.{p.output_ext}"
     mime = "video/quicktime" if download and p.output_ext == "mov" else MIME[p.output_ext]
     return _file(path, mime, filename=f"{stem}_clean.{p.output_ext}" if download else None, cache=False)
+
+
+@router.post("/{project_id}/exports/{key}", response_model=ProjectOut)
+async def make_export(project_id: str, key: str, db: DB):
+    """Prepare another resolution of the finished video (downscaled from the result; no extra credits)."""
+    p = get_project(db, project_id)
+    require_files(p)
+    opt = next((o for o in exports(p) if o.key == key), None)
+    if opt is None:
+        raise HTTPException(404, "That resolution isn't available for this video")
+    if not opt.ready:
+        d = pipeline.project_dir(p.id)
+        container, codec_args = media.output_spec(p.ext, (p.settings or {}).get("format", "source"))
+        try:
+            await run_in_threadpool(media.transcode_scaled, d / f"output.{p.output_ext}", d / f"export_{key}.{p.output_ext}",
+                                    opt.width, opt.height, codec_args)  # fmt: skip
+        except media.MediaError as exc:
+            raise HTTPException(500, f"Export failed: {exc}") from exc
+    return to_out(p)
+
+
+@router.get("/{project_id}/exports/{key}")
+def export_file(project_id: str, key: str, db: DB):
+    p = get_project(db, project_id)
+    require_files(p)
+    opt = next((o for o in exports(p) if o.key == key and o.ready), None)
+    if opt is None:
+        raise HTTPException(404, "Export not ready")
+    name = "output_original" if key == "original" else f"export_{key}"
+    stem = p.filename.rsplit(".", 1)[0]
+    suffix = "original" if key == "original" else key
+    mime = "video/quicktime" if p.output_ext == "mov" else MIME[p.output_ext]
+    return _file(pipeline.project_dir(p.id) / f"{name}.{p.output_ext}", mime, filename=f"{stem}_clean_{suffix}.{p.output_ext}", cache=False)
 
 
 @router.get("/{project_id}/preview.mp4")

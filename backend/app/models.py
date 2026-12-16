@@ -35,6 +35,9 @@ DEFAULT_SETTINGS = {
     "keep_audio": True,
     "match_resolution": True,
     "format": "source",  # source | mp4_h264 | mp4_hevc
+    "enhance": "original",  # original | 720p | 1080p (AI upscale after cleaning)
+    "restore_faces": True,  # GFPGAN on detected faces while upscaling
+    "detail": 0.5,  # upscaler detail strength 0 (smooth) .. 1 (keep fine texture)
 }
 
 

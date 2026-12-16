@@ -8,7 +8,7 @@ from ..config import get_settings
 from ..db import get_db
 from ..models import Project, UsageEvent
 from ..schemas import AccountOut, UsageOut
-from ..services import credits
+from ..services import credits, enhance
 
 router = APIRouter(prefix="/api", tags=["account"])
 
@@ -22,6 +22,8 @@ def account(db: Annotated[Session, Depends(get_db)]):
         period_start=credits.period_start(),
         inpaint_engine="gemini" if cfg.use_gemini else "lama",
         lama_ready=cfg.lama_model_path.exists(),
+        enhance_ready=enhance.models_present(cfg.models_dir),
+        faces_ready=enhance.models_present(cfg.models_dir, faces=True),
         gemini_enabled=cfg.gemini_enabled,
         gemini_model=cfg.gemini_image_model,
         file_ttl_hours=cfg.file_ttl_hours,

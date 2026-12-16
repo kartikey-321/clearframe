@@ -2,7 +2,8 @@ import { ChevronLeft, ChevronsLeftRight, Download, Pause, Play } from 'lucide-re
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { Progress, Spinner } from '../components/common'
-import { api, media, type Project } from '../lib/api'
+import { api, media, type ExportOption, type Project } from '../lib/api'
+import { pLabel, upscaledTo } from '../lib/enhance'
 import { bytes, clock } from '../lib/format'
 import { refreshAccount, useAccount, useProject } from '../lib/hooks'
 
@@ -27,6 +28,7 @@ export default function ResultPage() {
         </Link>
         <div className="title">{p.filename}</div>
         {p.status === 'done' && <span className="pill pill-green">Cleaned</span>}
+        {upscaledTo(p) && <span className="pill pill-blue">Upscaled to {upscaledTo(p)}</span>}
         {p.status === 'processing' && <span className="pill pill-blue">Processing {Math.round(p.progress * 100)}%</span>}
         {p.status === 'failed' && <span className="pill pill-red">Failed</span>}
         <div className="spacer" />
@@ -41,7 +43,7 @@ export default function ResultPage() {
           )}
         </section>
         <aside className="panel">
-          <ResultPanel p={p} ttl={account?.file_ttl_hours ?? 24} />
+          <ResultPanel p={p} ttl={account?.file_ttl_hours ?? 24} onChange={setProject} />
         </aside>
       </div>
     </div>
@@ -127,6 +129,9 @@ function Compare({ p, onFlagged }: { p: Project; onFlagged: (p: Project) => void
   const origin = bbox ? `${((bbox[0] + bbox[2] / 2) / p.width) * 100}% ${((bbox[1] + bbox[3] / 2) / p.height) * 100}%` : '85% 88%'
   const zoom = mode === 'zoom' ? { transform: 'scale(4)', transformOrigin: origin } : undefined
   const videoProps = { playsInline: true, muted: true, preload: 'auto' as const }
+  const up = upscaledTo(p)
+  const originalLabel = up ? `Original · ${pLabel(p.width, p.height)}` : 'Original'
+  const cleanedLabel = up ? `Cleaned · ${up}` : 'Cleaned'
 
   const originalVideo = (
     <video ref={original} src={media.source(p.id)} {...videoProps} style={{ ...zoom, objectFit: 'fill' }} />
@@ -177,13 +182,13 @@ function Compare({ p, onFlagged }: { p: Project; onFlagged: (p: Project) => void
             <div className="stage" style={{ aspectRatio: `${p.width} / ${p.height}` }}>
               {originalVideo}
               <span className="badge" style={{ left: 14, top: 14 }}>
-                Original
+                {originalLabel}
               </span>
             </div>
             <div className="stage" style={{ aspectRatio: `${p.width} / ${p.height}` }}>
               {cleanedVideo}
               <span className="badge" style={{ left: 14, top: 14 }}>
-                Cleaned
+                {cleanedLabel}
               </span>
             </div>
           </div>
@@ -198,10 +203,10 @@ function Compare({ p, onFlagged }: { p: Project; onFlagged: (p: Project) => void
             {originalVideo}
             {cleanedVideo}
             <span className="badge" style={{ left: 14, top: 14 }}>
-              Original
+              {originalLabel}
             </span>
             <span className="badge" style={{ right: 14, top: 14 }}>
-              Cleaned
+              {cleanedLabel}
             </span>
             <div
               className="compare-split"
@@ -298,9 +303,10 @@ function FlagBar({ p, time, onFlagged }: { p: Project; time: number; onFlagged: 
   )
 }
 
-function ResultPanel({ p, ttl }: { p: Project; ttl: number }) {
+function ResultPanel({ p, ttl, onChange }: { p: Project; ttl: number; onChange: (p: Project) => void }) {
   const done = p.status === 'done'
   const ext = (p.output_ext ?? 'mp4').toUpperCase()
+  const up = upscaledTo(p)
   return (
     <>
       <h3 style={{ fontSize: 19, marginBottom: 0 }}>{done ? 'Your clean video is ready' : 'Processing your video'}</h3>
@@ -318,6 +324,11 @@ function ResultPanel({ p, ttl }: { p: Project; ttl: number }) {
         <div className="stat stat-lg">
           <div className="k">Resolution</div>
           <div className="v">{done && p.output_width ? `${p.output_width}×${p.output_height}` : `${p.width}×${p.height}`}</div>
+          {up && (
+            <div className="k" style={{ marginTop: 2 }}>
+              from {p.width}×{p.height}
+            </div>
+          )}
         </div>
         <div className="stat stat-lg">
           <div className="k">File size</div>
@@ -328,6 +339,7 @@ function ResultPanel({ p, ttl }: { p: Project; ttl: number }) {
       <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
         <a className={`btn btn-primary btn-lg btn-block${done ? '' : ' disabled'}`} href={done ? media.download(p.id) : undefined} aria-disabled={!done} style={done ? undefined : { opacity: 0.5, pointerEvents: 'none' }}>
           <Download size={17} /> Download {ext}
+          {up ? ` · ${up}` : ''}
         </a>
         <div className="btn-pair">
           <button className="btn" disabled title="Coming soon">
@@ -338,6 +350,8 @@ function ResultPanel({ p, ttl }: { p: Project; ttl: number }) {
           </button>
         </div>
       </div>
+
+      {done && p.exports.length > 0 && <OtherResolutions p={p} onChange={onChange} />}
 
       <div>
         <h3 style={{ fontSize: 14, marginBottom: 8 }}>Other formats</h3>
@@ -367,5 +381,43 @@ function ResultPanel({ p, ttl }: { p: Project; ttl: number }) {
         Files are deleted from our servers after {ttl} hours. Invisible provenance data (e.g. SynthID) is not altered.
       </p>
     </>
+  )
+}
+
+function OtherResolutions({ p, onChange }: { p: Project; onChange: (p: Project) => void }) {
+  const [working, setWorking] = useState<string | null>(null)
+  const [error, setError] = useState<string | null>(null)
+
+  async function exportOne(o: ExportOption) {
+    setError(null)
+    if (!o.ready) {
+      setWorking(o.key)
+      try {
+        onChange(await api.makeExport(p.id, o.key))
+      } catch (e) {
+        setError((e as Error).message)
+        return
+      } finally {
+        setWorking(null)
+      }
+    }
+    window.location.href = media.exportFile(p.id, o.key)
+  }
+
+  return (
+    <div>
+      <h3 style={{ fontSize: 14, marginBottom: 8 }}>Other resolutions</h3>
+      <div className="formats">
+        {p.exports.map((o) => (
+          <div className="format-row" key={o.key}>
+            {o.label}
+            <button className="link-btn" onClick={() => exportOne(o)} disabled={working !== null}>
+              {working === o.key ? <Spinner size={13} /> : 'Export'}
+            </button>
+          </div>
+        ))}
+      </div>
+      {error && <div className="note red" style={{ marginTop: 8 }}>{error}</div>}
+    </div>
   )
 }

@@ -346,6 +346,14 @@ input[type='checkbox'] {
   accent-color: var(--accent);
   cursor: pointer;
 }
+.enhance-choice {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-top: 22px;
+  color: var(--text-2);
+  font-size: 13.5px;
+}
 .link-form {
   position: relative;
   display: flex;
@@ -391,7 +399,7 @@ input[type='checkbox'] {
 
 .steps {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(4, 1fr);
   gap: 16px;
   margin: 28px 0 38px;
 }
@@ -1020,4 +1028,71 @@ code {
   padding: 1px 5px;
   border-radius: 4px;
   background: var(--surface-3);
+}
+
+/* ---------------------------------------------------------------- enhance resolution */
+.table td.muted {
+  color: var(--muted);
+}
+.enhance-card {
+  padding: 16px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+.enhance-card.active {
+  border-color: var(--accent-line);
+  background: #161b2b;
+}
+.enhance-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 12px;
+}
+.enhance-head h3 {
+  margin: 0;
+}
+.res-options {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+}
+.res-opt {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 10px 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--surface);
+}
+.res-opt:hover:not(:disabled) {
+  background: var(--surface-2);
+}
+.res-opt:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.res-opt.selected {
+  border-color: var(--accent);
+  background: #1d2440;
+}
+.res-opt .name {
+  font-weight: 600;
+  font-size: 14px;
+}
+.res-opt .dims {
+  color: var(--muted);
+  font-size: 11.5px;
+}
+.upscale-line {
+  margin: 12px 0 6px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.upscale-line strong {
+  color: var(--text);
+  font-weight: 600;
 }

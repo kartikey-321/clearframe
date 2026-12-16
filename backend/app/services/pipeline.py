@@ -20,7 +20,7 @@ import numpy as np
 from ..config import get_settings
 from ..db import session_scope
 from ..models import Project, Status, utcnow
-from . import credits, detect, inpaint, media, sparkle
+from . import credits, detect, enhance, inpaint, media, sparkle
 from . import imaging as im
 
 log = logging.getLogger(__name__)
@@ -352,23 +352,40 @@ def _clean(s: _Snapshot, job: CleanJob, progress: _Progress) -> _Stats:
         p_encode = 0.5
         fixed_quality = None
 
+    # ---- optional AI upscale (runs on cleaned frames; the watermark path above is unchanged)
+    enhancer = _Enhancer.create(W, H, settings)
+    if enhancer:
+        engine += f" · {enhancer.label}"
+        if enhancer.warning:
+            warning = f"{warning}; {enhancer.warning}" if warning else enhancer.warning
+
     # ---- pass B: composite every frame and encode
-    progress(p_encode, "Cleaning frames")
+    progress(p_encode, "Cleaning and upscaling frames" if enhancer else "Cleaning frames")
     container, codec_args = (
         ("mp4", ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18"]) if job.preview else media.output_spec(s.ext, settings.get("format", "source"))
     )
-    if job.preview or not settings.get("match_resolution", True):
-        out_size = media.scaled_size(W, H, 1920)  # previews and "don't match" cap at 1080p
+    if enhancer:
+        frame_size = out_size = enhancer.size
+    elif job.preview or not settings.get("match_resolution", True):
+        frame_size, out_size = (W, H), media.scaled_size(W, H, 1920)  # previews and "don't match" cap at 1080p
     else:
-        out_size = (W, H)
+        frame_size = out_size = (W, H)
     keep_audio = settings.get("keep_audio", True) and s.has_audio
     final = out_dir / ("preview.mp4" if job.preview else f"output.{container}")
     tmp = final.with_name(f".tmp_{final.name}")
-    writer = media.FrameWriter(
-        tmp, width=W, height=H, fps=s.fps, container=container, codec_args=codec_args,
-        audio_source=src if keep_audio else None, audio_codec=s.audio_codec,
-        start=seek[0], duration=seek[1], out_size=out_size,
-    )  # fmt: skip
+
+    def open_writer(path: Path, size: tuple[int, int]) -> media.FrameWriter:
+        return media.FrameWriter(
+            path, width=size[0], height=size[1], fps=s.fps, container=container, codec_args=codec_args,
+            audio_source=src if keep_audio else None, audio_codec=s.audio_codec,
+            start=seek[0], duration=seek[1], out_size=size,
+        )  # fmt: skip
+
+    writer = open_writer(tmp, frame_size)
+    # an upscaled full run also keeps a cleaned copy at the original size ("Other resolutions · Original")
+    original_final = out_dir / f"output_original.{container}"
+    original_tmp = original_final.with_name(f".tmp_{original_final.name}")
+    original_writer = open_writer(original_tmp, (W, H)) if enhancer and not job.preview else None
 
     quality = _QualityMeter()
     n = max(1, end - start)
@@ -385,22 +402,72 @@ def _clean(s: _Snapshot, job: CleanJob, progress: _Progress) -> _Stats:
             if k % 6 == 0:
                 quality.sample(crop, cleaned, m)
             frame[box.y0 : box.y1, box.x0 : box.x1] = cleaned
-            writer.write(frame)
+            if original_writer:
+                original_writer.write(frame)
+            writer.write(enhancer.apply(frame) if enhancer else frame)
             frames += 1
             progress(p_encode + (0.98 - p_encode) * k / n)
         writer.close()
+        if original_writer:
+            original_writer.close()
     except Exception:
-        writer.abort()
+        for w in (writer, original_writer):
+            if w:
+                w.abort()
         tmp.unlink(missing_ok=True)
+        original_tmp.unlink(missing_ok=True)
         raise
+    finally:
+        if enhancer:
+            enhancer.release()
 
     if not job.preview:
-        for old in out_dir.glob("output.*"):
-            old.unlink()
+        for pattern in ("output.*", "output_original.*", "export_*"):  # stale results and their exports
+            for old in out_dir.glob(pattern):
+                old.unlink()
+        if original_writer:
+            shutil.move(original_tmp, original_final)
     shutil.move(tmp, final)
     progress(1.0)
     score = quality.score() if fixed_quality is None else fixed_quality
     return _Stats(container, out_size, final.stat().st_size, frames, score, engine, warning)
+
+
+class _Enhancer:
+    """Per-job upscaling state: Real-ESRGAN to the target size, GFPGAN on faces if asked for."""
+
+    def __init__(self, size: tuple[int, int], resolution: str, detail: float, faces: bool):
+        cfg = get_settings()
+        self.size = size
+        self.detail = detail
+        self.upscaler = enhance.Upscaler.get(cfg.models_dir, cfg.enhance_device)
+        self.faces: enhance.FaceRestorer | None = None
+        self.track = enhance.FaceTrack()
+        self.warning: str | None = None
+        if faces:
+            try:
+                self.faces = enhance.FaceRestorer.get(cfg.models_dir, cfg.enhance_device)
+            except Exception as exc:  # faces are a bonus; never fail the job over them
+                log.warning("face restoration unavailable: %s", exc)
+                self.warning = f"Face restoration skipped: {exc}"
+        self.label = f"Real-ESRGAN upscale to {resolution} ({size[0]}×{size[1]})" + (" + GFPGAN faces" if self.faces else "")
+
+    @classmethod
+    def create(cls, W: int, H: int, settings: dict) -> "_Enhancer | None":
+        resolution = settings.get("enhance", "original")
+        size = enhance.target_size(W, H, resolution)
+        if size is None:
+            return None
+        return cls(size, resolution, float(settings.get("detail", 0.5)), bool(settings.get("restore_faces", True)))
+
+    def apply(self, frame: np.ndarray) -> np.ndarray:
+        up = self.upscaler.upscale(frame, self.size[0], self.size[1], self.detail)
+        return self.faces.restore(frame, up, self.track) if self.faces else up
+
+    def release(self) -> None:
+        self.upscaler.release_cache()
+        if self.faces:
+            self.faces.release_cache()
 
 
 def _describe_engine(k: _KeyframeStats, lama: inpaint.LamaFiller, used_gemini: bool) -> tuple[str, str | None]:

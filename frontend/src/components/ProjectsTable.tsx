@@ -2,6 +2,7 @@ import { Trash2 } from 'lucide-react'
 import { useState } from 'react'
 import { Link } from 'react-router-dom'
 import { api, BUSY, media, type Project } from '../lib/api'
+import { enhanceLabel } from '../lib/enhance'
 import { clock, relativeTime } from '../lib/format'
 import { projectHref } from '../lib/routes'
 import { StatusPill } from './common'
@@ -36,9 +37,10 @@ export default function ProjectsTable({ projects, showCreated = false, onDeleted
     <table className="table">
       <thead>
         <tr>
-          <th style={{ width: '46%' }}>Video</th>
+          <th style={{ width: '40%' }}>Video</th>
           <th>Length</th>
           <th>Resolution</th>
+          <th>Enhance</th>
           <th>Status</th>
           {showCreated && <th>Created</th>}
           <th />
@@ -61,6 +63,7 @@ export default function ProjectsTable({ projects, showCreated = false, onDeleted
             <td>
               {p.width}×{p.height}
             </td>
+            <td className={enhanceLabel(p) === '—' ? 'muted' : undefined}>{enhanceLabel(p)}</td>
             <td>
               <StatusPill project={p} />
             </td>

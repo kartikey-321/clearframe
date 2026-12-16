@@ -272,6 +272,20 @@ class FrameWriter:
         self._proc.wait()
 
 
+def transcode_scaled(src: Path, dst: Path, width: int, height: int, codec_args: list[str]) -> None:
+    """Re-encode `src` at width x height (Lanczos), copying its audio. Writes atomically."""
+    tmp = dst.with_name(f".tmp_{dst.name}")
+    cmd = [FFMPEG, "-v", "error", "-y", "-nostdin", "-i", str(src), "-map", "0:v:0", "-map", "0:a:0?",
+           "-vf", f"scale={width}:{height}:flags=lanczos", *codec_args, "-pix_fmt", "yuv420p", "-c:a", "copy"]  # fmt: skip
+    if dst.suffix in (".mp4", ".mov"):
+        cmd += ["-movflags", "+faststart"]
+    try:
+        _run(cmd + [str(tmp)])
+        tmp.replace(dst)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def scaled_size(width: int, height: int, max_long_edge: int) -> tuple[int, int]:
     long_edge = max(width, height)
     if long_edge <= max_long_edge:

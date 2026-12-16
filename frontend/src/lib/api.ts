@@ -10,6 +10,7 @@ export type Status =
 
 export type ModelTier = 'fast' | 'balanced' | 'studio'
 export type OutputFormat = 'source' | 'mp4_h264' | 'mp4_hevc'
+export type Enhance = 'original' | '720p' | '1080p'
 
 export interface ProjectSettings {
   model: ModelTier
@@ -17,6 +18,29 @@ export interface ProjectSettings {
   keep_audio: boolean
   match_resolution: boolean
   format: OutputFormat
+  /** AI upscale after cleaning */
+  enhance: Enhance
+  restore_faces: boolean
+  /** upscaler detail strength, 0 (smooth) … 1 (keep fine texture) */
+  detail: number
+}
+
+export interface Estimate {
+  credits: number
+  seconds: number
+  clean_credits: number
+  upscale_credits: number
+  /** null when no upscale happens (Keep original, or the source is already that large) */
+  target_width: number | null
+  target_height: number | null
+}
+
+export interface ExportOption {
+  key: string
+  label: string
+  width: number
+  height: number
+  ready: boolean
 }
 
 export interface Detection {
@@ -51,7 +75,8 @@ export interface Project {
   has_proxy: boolean
   detection: Detection | null
   settings: ProjectSettings
-  estimate: { credits: number; seconds: number }
+  estimate: Estimate
+  exports: ExportOption[]
   preview_status: 'processing' | 'done' | 'failed' | null
   preview_progress: number
   preview_start: number
@@ -76,6 +101,8 @@ export interface Account {
   period_start: string
   inpaint_engine: 'lama' | 'gemini'
   lama_ready: boolean
+  enhance_ready: boolean
+  faces_ready: boolean
   gemini_enabled: boolean
   gemini_model: string
   file_ttl_hours: number
@@ -133,7 +160,9 @@ export const api = {
   process: (id: string) => request<Project>(`/api/projects/${id}/process`, { method: 'POST' }),
   flag: (id: string, start: number, end: number) =>
     request<Project>(`/api/projects/${id}/flag`, { method: 'POST', ...json({ start, end }) }),
-  importLink: (url: string) => request<Project>('/api/projects/from-url', { method: 'POST', ...json({ url }) }),
+  importLink: (url: string, enhance: Enhance) =>
+    request<Project>('/api/projects/from-url', { method: 'POST', ...json({ url, enhance }) }),
+  makeExport: (id: string, key: string) => request<Project>(`/api/projects/${id}/exports/${key}`, { method: 'POST' }),
   remove: (id: string) => request<void>(`/api/projects/${id}`, { method: 'DELETE' }),
   saveMask: (id: string, png: Blob) => {
     const form = new FormData()
@@ -142,7 +171,11 @@ export const api = {
   },
 
   /** Multipart upload with progress (fetch has no upload progress events). */
-  upload(file: File, onProgress: (fraction: number) => void): { promise: Promise<Project>; abort: () => void } {
+  upload(
+    file: File,
+    onProgress: (fraction: number) => void,
+    enhance: Enhance = 'original',
+  ): { promise: Promise<Project>; abort: () => void } {
     const xhr = new XMLHttpRequest()
     const promise = new Promise<Project>((resolve, reject) => {
       xhr.open('POST', '/api/projects')
@@ -156,6 +189,7 @@ export const api = {
       xhr.onabort = () => reject(new ApiError(0, 'Upload cancelled'))
       const form = new FormData()
       form.append('file', file)
+      form.append('enhance', enhance)
       xhr.send(form)
     })
     return { promise, abort: () => xhr.abort() }
@@ -166,6 +200,7 @@ export const media = {
   source: (id: string) => `/api/projects/${id}/source`,
   output: (id: string, v?: string | null) => `/api/projects/${id}/output?v=${encodeURIComponent(v ?? '')}`,
   download: (id: string) => `/api/projects/${id}/output?download=true`,
+  exportFile: (id: string, key: string) => `/api/projects/${id}/exports/${key}`,
   preview: (id: string, v: number) => `/api/projects/${id}/preview.mp4?v=${v}`,
   thumbnail: (id: string) => `/api/projects/${id}/thumbnail`,
   filmstrip: (id: string, i: number) => `/api/projects/${id}/filmstrip/${i}`,

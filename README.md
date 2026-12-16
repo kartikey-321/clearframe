@@ -1,9 +1,9 @@
 # Clearframe
 
-Remove the visible Google Flow watermark from video clips you own. Clearframe finds the mark, cleans every frame and keeps the original audio.
+Remove the visible Google Flow watermark from video clips you own, and optionally upscale them to 720p or 1080p. Clearframe finds the mark, cleans every frame and keeps the original audio.
 
 - **Frontend:** React 19, TypeScript, Vite and React Router (`frontend/`)
-- **Backend:** FastAPI, SQLAlchemy, PostgreSQL, ffmpeg, numpy/scipy/Pillow, and the inpainting engines: local LaMa (PyTorch) and optional Google Gemini (`backend/`). OpenCV is not used.
+- **Backend:** FastAPI, SQLAlchemy, PostgreSQL, ffmpeg, numpy/scipy/Pillow, the inpainting engines (local LaMa via PyTorch, optional Google Gemini) and the enhancement models (Real-ESRGAN, GFPGAN) (`backend/`). OpenCV is used only by face restoration, to align faces and paste them back; the watermark remover does not use it.
 
 ## How it works
 
@@ -14,7 +14,13 @@ Remove the visible Google Flow watermark from video clips you own. Clearframe fi
    - **Gemini** is optional, enabled with `INPAINT_ENGINE=gemini`, and used for Balanced and Studio. The masked area is painted magenta and Gemini fills it in. Outputs that change anything outside the mask are rejected, and those keyframes, along with any API errors, fall back to local LaMa.
    - **Tiers:** Fast uses a keyframe every 1 s, Balanced every 0.5 s, and Studio every 0.25 s. With Gemini, Balanced and Studio use every 2 s and 0.75 s, to limit API cost.
    - **Frames in between** take texture from the nearest model keyframes and lighting from the current frame. They also get a light temporal blend so they don't flicker.
-4. **Export.** Frames are piped back through ffmpeg, which re-encodes to the source format (or H.264 / HEVC). The audio stream is copied untouched whenever the container allows.
+4. **Enhance resolution (optional).** After a frame is cleaned it can be upscaled to 720p or 1080p. The short side becomes 720 or 1080 px, the aspect ratio is kept, and near-16:9 sources snap to 1280×720 / 1920×1080. This runs after cleaning, so the watermark models are not affected.
+   - **Real-ESRGAN** `realesr-general-x4v3`, a compact model for real-world video, upscales 4× on the Apple GPU. The result is then resampled to the exact target size. 720p frames are processed in overlapping tiles, which is faster on an 8 GB Mac. On an M2 it takes about 0.8 s per 480p frame and about 2.4 s per 720p frame.
+   - **Detail strength** blends in its weak-denoise twin (`realesr-general-wdn-x4v3`), the same way Real-ESRGAN's own `-dn` option works. Low gives a smoother result with less compression noise; High keeps fine texture and grain.
+   - **Restore faces** (on by default) uses RetinaFace (facexlib) to find faces in the cleaned frame. GFPGAN v1.4 restores each aligned 512×512 face, which is then blended into the upscaled frame. Detection jitter is smoothed between frames and GFPGAN's noise is fixed, so faces don't shimmer. GFPGAN's network is re-implemented in `app/services/gfpgan_arch.py`, which avoids depending on `basicsr` (it no longer imports on current torchvision).
+   - **Other resolutions:** an upscaled run also saves a cleaned copy at the original size. Smaller sizes, such as 720p from a 1080p result, are made on request by downscaling the result with ffmpeg, which takes a few seconds and costs no extra credits.
+   - **Cost:** 2 credits per minute for 720p and 3 for 1080p, on top of the cleaning tier.
+5. **Export.** Frames are piped back through ffmpeg, which re-encodes to the source format (or H.264 / HEVC). The audio stream is copied untouched whenever the container allows.
 
 Invisible provenance data such as SynthID is not touched. Media files are deleted 24 hours after processing finishes.
 
@@ -22,7 +28,8 @@ Invisible provenance data such as SynthID is not touched. Media files are delete
 
 ```bash
 brew install postgresql@16 uv ffmpeg node
-./scripts/download_models.sh   # local LaMa model, ~196 MB, checksum-verified
+./scripts/download_models.sh   # LaMa + Real-ESRGAN + GFPGAN/RetinaFace, ~640 MB, checksum-verified
+                               # (--no-faces skips the two face models, ~440 MB)
 ```
 
 On this machine Postgres runs on port **5433**, because port 5432 is taken by another server. The setup was:
@@ -76,10 +83,12 @@ cd frontend && npm run build && npm run lint
 | `INPAINT_ENGINE` | `lama` | `lama` (local) or `gemini` for Balanced/Studio; Fast always uses local LaMa |
 | `LAMA_DEVICE` | `auto` | `mps` (Apple GPU), `cpu`, or `auto` |
 | `LAMA_MAX_SIDE` | `768` | Crops larger than this are downscaled before going into LaMa |
+| `MODELS_DIR` | `backend/models` | Where the upscaling and face models are read from |
+| `ENHANCE_DEVICE` | `auto` | `auto` (Apple GPU if available), `mps` or `cpu` for upscaling and face restoration |
 | `GEMINI_API_KEY` | empty | Needed only when `INPAINT_ENGINE=gemini` |
 | `GEMINI_IMAGE_MODEL` | `gemini-2.5-flash-image` | Model for Balanced |
 | `GEMINI_STUDIO_MODEL` | `gemini-2.5-flash-image` | Model for Studio and flagged-frame re-runs |
-| `MONTHLY_CREDIT_LIMIT` | `60` | Credits per calendar month (Fast 1, Balanced 2, Studio 5 per minute of video) |
+| `MONTHLY_CREDIT_LIMIT` | `60` | Credits per calendar month (Fast 1, Balanced 2, Studio 5 per minute of video; upscaling adds 2 for 720p or 3 for 1080p) |
 | `MAX_UPLOAD_MB` | `2048` | Upload size limit |
 | `FILE_TTL_HOURS` | `24` | Media retention |
 
@@ -87,21 +96,23 @@ cd frontend && npm run build && npm run lint
 
 - Single local user, with no login. Credits are tracked in Postgres.
 - **Paste a link** imports a direct video link (`…/clip.mp4`) or a public Google Drive share link. Links that need a sign-in, such as Google Flow project pages, can't be fetched, so download the clip and upload it instead. The importer refuses addresses on this machine or the local network.
-- These features appear in the UI but are disabled: "Copy link", "Save to Drive" and the "Other formats" exports. The H.264 / HEVC choice in the editor's **Format** menu does work.
+- These features appear in the UI but are disabled: "Copy link", "Save to Drive" and the "Other formats" exports. The H.264 / HEVC choice in the editor's **Format** menu does work, and so do the "Other resolutions" exports after an upscale.
 - Jobs run one at a time on a background thread. A job interrupted by a server restart is marked failed, and its credits are refunded.
 
 ## API
 
 | Method | Path | |
 | --- | --- | --- |
-| `POST` | `/api/projects` | Upload a video (multipart `file`), then detection starts |
-| `POST` | `/api/projects/from-url` | Import from a link (`{"url": …}`), then detection starts |
+| `POST` | `/api/projects` | Upload a video (multipart `file`, optional `enhance` = `720p` / `1080p`), then detection starts |
+| `POST` | `/api/projects/from-url` | Import from a link (`{"url": …, "enhance": …}`), then detection starts |
 | `GET` | `/api/projects` / `/api/projects/{id}` | List or read projects (poll this for progress) |
-| `PATCH` | `/api/projects/{id}/settings` | Change model, mask padding, audio, resolution or format |
+| `PATCH` | `/api/projects/{id}/settings` | Change model, mask padding, audio, format, or enhancement (`enhance`, `restore_faces`, `detail`) |
 | `POST` | `/api/projects/{id}/detect` | Re-run auto-detect |
 | `GET/PUT` | `/api/projects/{id}/mask` | Read or replace the mask (PNG) |
 | `POST` | `/api/projects/{id}/preview` | Clean a 5-second preview from `start` |
 | `POST` | `/api/projects/{id}/process` | Charge credits and clean the full video |
 | `POST` | `/api/projects/{id}/flag` | Re-run a time range with Studio at no extra cost |
 | `GET` | `/api/projects/{id}/output?download=true` | Download the result |
+| `POST` | `/api/projects/{id}/exports/{key}` | Prepare another resolution of an upscaled result (`720p` or `original`) |
+| `GET` | `/api/projects/{id}/exports/{key}` | Download that resolution |
 | `GET` | `/api/account`, `/api/usage` | Credits and history |

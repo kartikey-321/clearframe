@@ -18,6 +18,10 @@ class Settings(BaseSettings):
     lama_device: str = "auto"  # auto | mps | cpu
     lama_max_side: int = 768
 
+    # Resolution enhancement (separate from watermark removal): Real-ESRGAN + optional GFPGAN faces
+    models_dir: Path = BACKEND_DIR / "models"
+    enhance_device: str = "auto"  # auto | mps | cpu
+
     gemini_api_key: str = ""
     gemini_image_model: str = "gemini-2.5-flash-image"
     gemini_studio_model: str = "gemini-2.5-flash-image"
