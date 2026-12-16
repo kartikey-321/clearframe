@@ -21,3 +21,6 @@ dist/
 .DS_Store
 .vscode/
 .idea/
+
+# Local model weights (scripts/download_models.sh)
+backend/models/

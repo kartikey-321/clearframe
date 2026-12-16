@@ -1,3 +1,107 @@
 # Clearframe
 
-Remove the visible Google Flow watermark from your own video clips.
+Remove the visible Google Flow watermark from video clips you own. Clearframe finds the mark, cleans every frame and keeps the original audio.
+
+- **Frontend:** React 19, TypeScript, Vite and React Router (`frontend/`)
+- **Backend:** FastAPI, SQLAlchemy, PostgreSQL, ffmpeg, numpy/scipy/Pillow, and the inpainting engines: local LaMa (PyTorch) and optional Google Gemini (`backend/`). OpenCV is not used.
+
+## How it works
+
+1. **The Flow sparkle is removed exactly.** The four-point sparkle that Flow / Veo adds is a fixed white shape blended at about 30% opacity. Its per-pixel coverage was measured from real clips and is stored in `backend/app/assets/flow_sparkle.npz`. For each video the app locates it, fits its centre, size and opacity, and then subtracts the overlay: `original = (shown − a·A·255) / (1 − a·A)`. No pixels are invented, so no ghost, outline or dot is left. This takes about 2 s per 8 s clip and uses no AI model. The fit is accepted only if the star's outline disappears into the surrounding scene; otherwise, or if you edit the mask by hand, the generic path below is used.
+2. **Detect (other marks).** The detector samples frames and looks for edges that stay in the same place while the scene changes. It gives extra weight to the corners, because Flow usually puts the mark bottom-right. A second pass over every frame uses template matching to build the per-frame presence track (the blue bar in the editor), the motion offsets and an opacity estimate.
+3. **Inpaint.** Only a crop around the mark is processed, so even 4K clips stay light on memory. The model fills *keyframes*:
+   - **Local LaMa** is the default. It's the big-lama model, running with PyTorch on the Apple GPU (MPS), at about 1.2 s per keyframe on an M2. Nothing leaves the machine.
+   - **Gemini** is optional, enabled with `INPAINT_ENGINE=gemini`, and used for Balanced and Studio. The masked area is painted magenta and Gemini fills it in. Outputs that change anything outside the mask are rejected, and those keyframes, along with any API errors, fall back to local LaMa.
+   - **Tiers:** Fast uses a keyframe every 1 s, Balanced every 0.5 s, and Studio every 0.25 s. With Gemini, Balanced and Studio use every 2 s and 0.75 s, to limit API cost.
+   - **Frames in between** take texture from the nearest model keyframes and lighting from the current frame. They also get a light temporal blend so they don't flicker.
+4. **Export.** Frames are piped back through ffmpeg, which re-encodes to the source format (or H.264 / HEVC). The audio stream is copied untouched whenever the container allows.
+
+Invisible provenance data such as SynthID is not touched. Media files are deleted 24 hours after processing finishes.
+
+## Prerequisites (macOS)
+
+```bash
+brew install postgresql@16 uv ffmpeg node
+./scripts/download_models.sh   # local LaMa model, ~196 MB, checksum-verified
+```
+
+On this machine Postgres runs on port **5433**, because port 5432 is taken by another server. The setup was:
+
+```bash
+sed -i '' 's/^#\{0,1\}port = 5432/port = 5433/' /opt/homebrew/var/postgresql@16/postgresql.conf
+brew services start postgresql@16
+createdb -h localhost -p 5433 clearframe
+createdb -h localhost -p 5433 clearframe_test   # for the API tests
+```
+
+## Setup
+
+```bash
+# backend
+cd backend
+cp .env.example .env        # then set DATABASE_URL and GEMINI_API_KEY
+uv sync                     # Python 3.12 venv + deps
+
+# frontend
+cd ../frontend
+npm install
+```
+
+Inpainting works out of the box with the local LaMa model; no API key is needed. To use Gemini for Balanced and Studio, set `INPAINT_ENGINE=gemini` and a `GEMINI_API_KEY` from [Google AI Studio](https://aistudio.google.com/apikey). Gemini's image models need billing enabled, because the free-tier quota for them is 0.
+
+The tables are created automatically the first time the API starts.
+
+## Run
+
+```bash
+./scripts/dev.sh
+```
+
+Then open http://localhost:5173. The API runs on http://127.0.0.1:8000, with interactive docs at `/docs`. Vite proxies `/api` to the API.
+
+## Tests
+
+```bash
+cd backend && uv run pytest        # engine tests + end-to-end API test (uses clearframe_test DB)
+cd frontend && npm run build && npm run lint
+```
+
+`uv run python -m tests.make_sample out.mp4 --width 1920 --height 1080` generates a synthetic clip with a Flow-style mark, so you can test without a real clip.
+
+## Configuration (`backend/.env`)
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `DATABASE_URL` | none | `postgresql+psycopg://USER@localhost:5433/clearframe` |
+| `INPAINT_ENGINE` | `lama` | `lama` (local) or `gemini` for Balanced/Studio; Fast always uses local LaMa |
+| `LAMA_DEVICE` | `auto` | `mps` (Apple GPU), `cpu`, or `auto` |
+| `LAMA_MAX_SIDE` | `768` | Crops larger than this are downscaled before going into LaMa |
+| `GEMINI_API_KEY` | empty | Needed only when `INPAINT_ENGINE=gemini` |
+| `GEMINI_IMAGE_MODEL` | `gemini-2.5-flash-image` | Model for Balanced |
+| `GEMINI_STUDIO_MODEL` | `gemini-2.5-flash-image` | Model for Studio and flagged-frame re-runs |
+| `MONTHLY_CREDIT_LIMIT` | `60` | Credits per calendar month (Fast 1, Balanced 2, Studio 5 per minute of video) |
+| `MAX_UPLOAD_MB` | `2048` | Upload size limit |
+| `FILE_TTL_HOURS` | `24` | Media retention |
+
+## Scope notes
+
+- Single local user, with no login. Credits are tracked in Postgres.
+- **Paste a link** imports a direct video link (`…/clip.mp4`) or a public Google Drive share link. Links that need a sign-in, such as Google Flow project pages, can't be fetched, so download the clip and upload it instead. The importer refuses addresses on this machine or the local network.
+- These features appear in the UI but are disabled: "Copy link", "Save to Drive" and the "Other formats" exports. The H.264 / HEVC choice in the editor's **Format** menu does work.
+- Jobs run one at a time on a background thread. A job interrupted by a server restart is marked failed, and its credits are refunded.
+
+## API
+
+| Method | Path | |
+| --- | --- | --- |
+| `POST` | `/api/projects` | Upload a video (multipart `file`), then detection starts |
+| `POST` | `/api/projects/from-url` | Import from a link (`{"url": …}`), then detection starts |
+| `GET` | `/api/projects` / `/api/projects/{id}` | List or read projects (poll this for progress) |
+| `PATCH` | `/api/projects/{id}/settings` | Change model, mask padding, audio, resolution or format |
+| `POST` | `/api/projects/{id}/detect` | Re-run auto-detect |
+| `GET/PUT` | `/api/projects/{id}/mask` | Read or replace the mask (PNG) |
+| `POST` | `/api/projects/{id}/preview` | Clean a 5-second preview from `start` |
+| `POST` | `/api/projects/{id}/process` | Charge credits and clean the full video |
+| `POST` | `/api/projects/{id}/flag` | Re-run a time range with Studio at no extra cost |
+| `GET` | `/api/projects/{id}/output?download=true` | Download the result |
+| `GET` | `/api/account`, `/api/usage` | Credits and history |
