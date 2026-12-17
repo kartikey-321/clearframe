@@ -244,3 +244,27 @@ def test_cancel_refunds_and_restores(client, sample):
     # a later run is not affected by the earlier cancel
     assert client.post(f"/api/projects/{pid}/process").status_code == 200
     assert wait_for(client, pid, lambda p: p["status"] != "processing", timeout=300)["status"] == "done"
+
+
+@pytest.mark.parametrize("size", [(2560, 1440), (854, 480)])
+def test_clean_only_keeps_source_resolution(client, tmp_path, size):
+    """Without "Enhance resolution", the cleaned file has exactly the source's dimensions
+    (no 1080p cap, even if the legacy match_resolution flag is off)."""
+    from app.services import media, pipeline
+
+    w, h = size
+    clip = tmp_path / f"clip_{w}x{h}.mp4"
+    subprocess.run([sys.executable, "-m", "tests.make_sample", str(clip), "--width", str(w), "--height", str(h), "--seconds", "1", "--flow"],
+                   check=True, cwd=Path(__file__).parent.parent)  # fmt: skip
+    with clip.open("rb") as fh:
+        pid = client.post("/api/projects", files={"file": (clip.name, fh, "video/mp4")}).json()["id"]
+    wait_for(client, pid, lambda p: p["status"] in ("ready", "needs_review", "failed"))
+    p = client.patch(f"/api/projects/{pid}/settings", json={"model": "fast", "match_resolution": False}).json()
+    assert p["settings"]["enhance"] == "original" and p["estimate"]["target_width"] is None
+    assert client.post(f"/api/projects/{pid}/process").status_code == 200
+    p = wait_for(client, pid, lambda p: p["status"] in ("done", "failed"), timeout=300)
+    assert p["status"] == "done", p["error"]
+    assert (p["output_width"], p["output_height"]) == (w, h)
+    out = media.probe(pipeline.project_dir(pid) / f"output.{p['output_ext']}")
+    assert (out.width, out.height) == (w, h)
+    assert p["exports"] == []  # nothing upscaled, so no "Other resolutions"

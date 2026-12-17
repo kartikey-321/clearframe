@@ -427,10 +427,10 @@ def _clean(s: _Snapshot, job: CleanJob, progress: _Progress) -> _Stats:
     )
     if enhancer:
         frame_size = out_size = enhancer.size
-    elif job.preview or not settings.get("match_resolution", True):
-        frame_size, out_size = (W, H), media.scaled_size(W, H, 1920)  # previews and "don't match" cap at 1080p
+    elif job.preview:
+        frame_size, out_size = (W, H), media.scaled_size(W, H, 1920)  # the in-editor preview caps at 1080p
     else:
-        frame_size = out_size = (W, H)
+        frame_size = out_size = (W, H)  # watermark removal alone never changes the resolution
     keep_audio = settings.get("keep_audio", True) and s.has_audio
     final = out_dir / ("preview.mp4" if job.preview else f"output.{container}")
     tmp = final.with_name(f".tmp_{final.name}")
