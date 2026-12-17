@@ -33,7 +33,7 @@ DEFAULT_SETTINGS = {
     "model": "balanced",  # fast | balanced | studio
     "mask_padding": 6,  # px at source resolution
     "keep_audio": True,
-    "match_resolution": True,
+    "match_resolution": True,  # legacy, ignored: without an upscale the output always keeps the source size
     "format": "source",  # source | mp4_h264 | mp4_hevc
     "enhance": "original",  # original | 720p | 1080p (AI upscale after cleaning)
     "upscaler": "fast",  # fast (light video model) | best (general model + detail blend)
