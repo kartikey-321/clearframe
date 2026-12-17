@@ -2,7 +2,8 @@ import { Brush, Check, ChevronLeft, Eraser, Pause, Play, SquareDashed, Star, X }
 import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { Progress, Spinner } from '../components/common'
-import { api, ApiError, media, type ModelTier, type Project, type ProjectSettings } from '../lib/api'
+import { api, ApiError, media, type Enhance, type ModelTier, type Project, type ProjectSettings, type UpscaleModel } from '../lib/api'
+import { DETAIL_LEVELS, detailLevel, pLabel, targetSize } from '../lib/enhance'
 import { clock, credits, duration } from '../lib/format'
 import { refreshAccount, useAccount, useProject } from '../lib/hooks'
 
@@ -35,6 +36,8 @@ export default function EditorPage() {
       reload={reload}
       engine={account?.inpaint_engine ?? 'lama'}
       lamaReady={account?.lama_ready ?? true}
+      enhanceReady={account?.enhance_ready ?? true}
+      facesReady={account?.faces_ready ?? true}
       onProcessed={() => navigate(`/projects/${project.id}/result`)}
     />
   )
@@ -58,10 +61,12 @@ interface EditorProps {
   reload: () => void
   engine: 'lama' | 'gemini'
   lamaReady: boolean
+  enhanceReady: boolean
+  facesReady: boolean
   onProcessed: () => void
 }
 
-function Editor({ project: p, setProject, reload, engine, lamaReady, onProcessed }: EditorProps) {
+function Editor({ project: p, setProject, reload, engine, lamaReady, enhanceReady, facesReady, onProcessed }: EditorProps) {
   const video = useRef<HTMLVideoElement>(null)
   const canvas = useRef<HTMLCanvasElement>(null)
   const [tool, setTool] = useState<Tool>('auto')
@@ -254,6 +259,11 @@ function Editor({ project: p, setProject, reload, engine, lamaReady, onProcessed
     await run('preview', () => api.preview(p.id, time))
   }
 
+  async function cancelPreview() {
+    previewRequested.current = false
+    await run('cancel-preview', () => api.cancel(p.id, true))
+  }
+
   useEffect(() => {
     if (previewRequested.current && p.preview_status === 'done') {
       previewRequested.current = false
@@ -280,6 +290,8 @@ function Editor({ project: p, setProject, reload, engine, lamaReady, onProcessed
   const aspect = `${p.width} / ${p.height}`
   const bbox = det?.bbox
   const previewBusy = p.preview_status === 'processing'
+  const target = targetSize(p.width, p.height, settings.enhance ?? 'original')
+  const est = p.estimate
 
   return (
     <div className="workspace">
@@ -300,18 +312,23 @@ function Editor({ project: p, setProject, reload, engine, lamaReady, onProcessed
             View result
           </Link>
         )}
-        <button className="btn" onClick={preview} disabled={!editable || !det || previewBusy || busyAction !== null}>
-          {previewBusy ? (
-            <>
-              <Spinner size={14} /> Preview {Math.round(p.preview_progress * 100)}%
-            </>
-          ) : (
-            'Preview 5 s'
-          )}
-        </button>
+        {previewBusy ? (
+          <>
+            <span className="pill pill-lg pill-blue">
+              <Spinner size={13} /> Preview {Math.round(p.preview_progress * 100)}%
+            </span>
+            <button className="btn" onClick={cancelPreview} disabled={busyAction !== null}>
+              <X size={14} /> Cancel preview
+            </button>
+          </>
+        ) : (
+          <button className="btn" onClick={preview} disabled={!editable || !det || busyAction !== null}>
+            Preview 5 s
+          </button>
+        )}
         <button className="btn btn-primary" onClick={process} disabled={!editable || !det || busyAction !== null}>
           {busyAction === 'process' ? <Spinner size={14} /> : null}
-          Remove watermark
+          {target ? `Clean & upscale to ${pLabel(target[0], target[1])}` : 'Remove watermark'}
         </button>
       </header>
 
@@ -523,6 +540,15 @@ function Editor({ project: p, setProject, reload, engine, lamaReady, onProcessed
             )}
           </div>
 
+          <EnhanceCard
+            p={p}
+            settings={settings}
+            editable={editable}
+            enhanceReady={enhanceReady}
+            facesReady={facesReady}
+            onChange={patchSettings}
+          />
+
           <div>
             <h3>Output</h3>
             <label className="field-row">
@@ -533,15 +559,6 @@ function Editor({ project: p, setProject, reload, engine, lamaReady, onProcessed
                 disabled={!p.has_audio || !editable}
                 title={p.has_audio ? undefined : 'This video has no audio track'}
                 onChange={(e) => patchSettings({ keep_audio: e.target.checked })}
-              />
-            </label>
-            <label className="field-row">
-              <span className="field-label">Match source resolution</span>
-              <input
-                type="checkbox"
-                checked={settings.match_resolution}
-                disabled={!editable}
-                onChange={(e) => patchSettings({ match_resolution: e.target.checked })}
               />
             </label>
             <div className="field-label" style={{ margin: '10px 0 8px' }}>
@@ -562,11 +579,138 @@ function Editor({ project: p, setProject, reload, engine, lamaReady, onProcessed
           <div className="estimate">
             Estimated cost
             <strong>
-              {credits(p.estimate.credits)} credits · {duration(p.estimate.seconds)}
+              {est.upscale_credits > 0
+                ? `${credits(est.clean_credits)} + ${credits(est.upscale_credits)} upscale = ${credits(est.credits)}`
+                : credits(est.credits)}{' '}
+              credits · {duration(est.seconds)}
             </strong>
           </div>
         </aside>
       </div>
+    </div>
+  )
+}
+
+const ENHANCE_OPTIONS: { id: Enhance; name: string }[] = [
+  { id: 'original', name: 'Original' },
+  { id: '720p', name: '720p' },
+  { id: '1080p', name: '1080p' },
+]
+
+interface EnhanceCardProps {
+  p: Project
+  settings: ProjectSettings
+  editable: boolean
+  enhanceReady: boolean
+  facesReady: boolean
+  onChange: (patch: Partial<ProjectSettings>) => void
+}
+
+const UPSCALE_MODELS: { id: UpscaleModel; name: string; hint: string }[] = [
+  { id: 'fast', name: 'Fast', hint: 'Light video model · about 2× quicker' },
+  { id: 'best', name: 'Best quality', hint: 'Full model · sharper fine detail' },
+]
+
+function EnhanceCard({ p, settings, editable, enhanceReady, facesReady, onChange }: EnhanceCardProps) {
+  const chosen = settings.enhance ?? 'original'
+  const target = targetSize(p.width, p.height, chosen)
+  const scale = target ? (target[0] * target[1]) / (p.width * p.height) : 1
+  return (
+    <div className={`enhance-card${target ? ' active' : ''}`}>
+      <div className="enhance-head">
+        <h3>Enhance resolution</h3>
+        <span className="pill pill-blue">AI upscale</span>
+      </div>
+      <div className="res-options">
+        {ENHANCE_OPTIONS.map((o) => {
+          const t = targetSize(p.width, p.height, o.id)
+          const possible = o.id === 'original' || t !== null
+          return (
+            <button
+              key={o.id}
+              className={`res-opt${chosen === o.id ? ' selected' : ''}`}
+              disabled={!editable || !possible}
+              title={possible ? undefined : `This video is already ${pLabel(p.width, p.height)} or larger`}
+              onClick={() => onChange({ enhance: o.id })}
+              aria-pressed={chosen === o.id}
+            >
+              <span className="name">{o.name}</span>
+              <span className="dims">{o.id === 'original' ? pLabel(p.width, p.height) : t ? `${t[0]}×${t[1]}` : 'n/a'}</span>
+            </button>
+          )
+        })}
+      </div>
+      {target ? (
+        <>
+          <div className="upscale-line">
+            {p.width}×{p.height} <span>→</span>{' '}
+            <strong>
+              {target[0]}×{target[1]} · {Number.isInteger(scale) ? scale : scale.toFixed(2)}× upscale
+            </strong>
+          </div>
+          <div className="field-label" style={{ marginTop: 12 }}>
+            Upscaler
+          </div>
+          <div className="res-options compact">
+            {UPSCALE_MODELS.map((m) => (
+              <button
+                key={m.id}
+                className={`res-opt${(settings.upscaler ?? 'fast') === m.id ? ' selected' : ''}`}
+                disabled={!editable}
+                onClick={() => onChange({ upscaler: m.id })}
+                aria-pressed={(settings.upscaler ?? 'fast') === m.id}
+              >
+                <span className="name">{m.name}</span>
+                <span className="dims">{m.hint}</span>
+              </button>
+            ))}
+          </div>
+          {settings.upscaler === 'best' && (
+            <>
+              <div className="field-label" style={{ marginTop: 12 }}>
+                Detail strength
+              </div>
+              <div className="res-options compact">
+                {DETAIL_LEVELS.map((l) => (
+                  <button
+                    key={l.value}
+                    className={`res-opt${detailLevel(settings.detail ?? 0.5) === l.value ? ' selected' : ''}`}
+                    disabled={!editable}
+                    title={l.hint}
+                    onClick={() => onChange({ detail: l.value })}
+                    aria-pressed={detailLevel(settings.detail ?? 0.5) === l.value}
+                  >
+                    <span className="name">{l.name}</span>
+                  </button>
+                ))}
+              </div>
+            </>
+          )}
+          <label className="field-row" style={{ marginTop: 6 }}>
+            <span className="field-label" title="Detects faces and restores them with GFPGAN while upscaling">
+              Restore faces
+            </span>
+            <input
+              type="checkbox"
+              checked={settings.restore_faces && facesReady}
+              disabled={!editable || !facesReady}
+              title={facesReady ? undefined : 'Face models missing: run scripts/download_models.sh'}
+              onChange={(e) => onChange({ restore_faces: e.target.checked })}
+            />
+          </label>
+          <div className="caption">Slower: adds about 0.7 s for every frame that shows a face.</div>
+          {!enhanceReady && (
+            <div className="note red" style={{ marginTop: 10 }}>
+              Upscaling model not found. Run <code>scripts/download_models.sh</code> and restart the API.
+            </div>
+          )}
+        </>
+      ) : (
+        <div className="caption" style={{ marginTop: 10 }}>
+          {chosen === 'original' ? 'Keeps the source resolution.' : `This video is already ${pLabel(p.width, p.height)}, so it isn't upscaled.`}{' '}
+          Upscaling runs locally with Real-ESRGAN.
+        </div>
+      )}
     </div>
   )
 }

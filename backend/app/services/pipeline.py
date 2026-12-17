@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import shutil
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -20,7 +21,7 @@ import numpy as np
 from ..config import get_settings
 from ..db import session_scope
 from ..models import Project, Status, utcnow
-from . import credits, detect, inpaint, media, sparkle
+from . import credits, detect, enhance, inpaint, media, sparkle
 from . import imaging as im
 
 log = logging.getLogger(__name__)
@@ -30,6 +31,29 @@ PREVIEW_SECONDS = 5.0
 REVIEW_CONFIDENCE = detect.REVIEW_CONFIDENCE
 BROWSER_CODECS = {"h264", "vp8", "vp9", "av1"}
 KEYFRAME_BATCH = 8
+
+
+class Cancelled(Exception):
+    """Raised inside a job when the user pressed Cancel."""
+
+
+_cancel: dict[tuple[str, bool], threading.Event] = {}
+_cancel_lock = threading.Lock()
+
+
+def _cancel_event(project_id: str, preview: bool) -> threading.Event:
+    with _cancel_lock:
+        return _cancel.setdefault((project_id, preview), threading.Event())
+
+
+def arm_cancel(project_id: str, preview: bool) -> None:
+    """Called when a job is queued: forget any stale cancel request for it."""
+    _cancel_event(project_id, preview).clear()
+
+
+def request_cancel(project_id: str, preview: bool) -> None:
+    """Ask a queued or running clean/preview job to stop at the next frame."""
+    _cancel_event(project_id, preview).set()
 
 
 def submit(fn, *args) -> None:
@@ -54,11 +78,14 @@ def source_path(p: Project) -> Path:
 class _Progress:
     """Throttled progress writer."""
 
-    def __init__(self, project_id: str, field: str = "progress"):
+    def __init__(self, project_id: str, field: str = "progress", cancel: threading.Event | None = None):
         self.id, self.field = project_id, field
+        self.cancel = cancel
         self._last = 0.0
 
     def __call__(self, frac: float, stage: str | None = None) -> None:
+        if self.cancel is not None and self.cancel.is_set():
+            raise Cancelled()
         now = time.monotonic()
         if now - self._last < 0.5 and frac < 1.0 and stage is None:
             return
@@ -117,6 +144,10 @@ class CleanJob:
 
 def run_clean(job: CleanJob) -> None:
     field_name = "preview_progress" if job.preview else "progress"
+    cancel = _cancel_event(job.project_id, job.preview)
+    if cancel.is_set():  # cancelled while still queued
+        _finish_cancelled(job)
+        return
     with session_scope() as db:
         p = db.get(Project, job.project_id)
         if p is None:
@@ -128,7 +159,11 @@ def run_clean(job: CleanJob) -> None:
         snap = _Snapshot.of(p)
 
     try:
-        stats = _clean(snap, job, _Progress(job.project_id, field_name))
+        stats = _clean(snap, job, _Progress(job.project_id, field_name, cancel))
+    except Cancelled:
+        log.info("%s for %s cancelled", "preview" if job.preview else "clean", job.project_id)
+        _finish_cancelled(job)
+        return
     except Exception as exc:
         log.exception("clean failed for %s", job.project_id)
         if job.preview:
@@ -157,6 +192,28 @@ def run_clean(job: CleanJob) -> None:
             p.engine = stats.engine
             p.completed_at = utcnow()
             p.expires_at = utcnow() + timedelta(hours=get_settings().file_ttl_hours)
+
+
+def _finish_cancelled(job: CleanJob) -> None:
+    """Undo a cancelled job: refund it and put the project back to where it was before."""
+    _cancel_event(job.project_id, job.preview).clear()
+    with session_scope() as db:
+        p = db.get(Project, job.project_id)
+        if p is None:
+            return
+        if job.preview:
+            p.preview_status, p.preview_progress, p.preview_error = None, 0.0, None
+            return
+        if job.charged:
+            credits.refund(db, p.id, job.charged, "Refund: cancelled")
+            p.credits_charged = max(0.0, p.credits_charged - job.charged)
+        had_output = bool(p.output_ext) and (project_dir(p.id) / f"output.{p.output_ext}").exists()
+        if had_output:
+            p.status, p.progress = Status.DONE, 1.0
+        else:
+            confident = (p.detection or {}).get("confidence", 0) >= REVIEW_CONFIDENCE
+            p.status, p.progress = (Status.READY if confident else Status.NEEDS_REVIEW), 0.0
+        p.stage, p.error = None, None
 
 
 @dataclass
@@ -352,23 +409,44 @@ def _clean(s: _Snapshot, job: CleanJob, progress: _Progress) -> _Stats:
         p_encode = 0.5
         fixed_quality = None
 
+    # ---- optional AI upscale (runs on cleaned frames; the watermark path above is unchanged)
+    enhancer = _Enhancer.create(W, H, settings)
+    if enhancer:
+        if enhancer.needs_compile(H, W):
+            progress(p_encode, "Preparing the upscaler (first time for this video size)")
+        enhancer.prepare(H, W)
+        progress(p_encode)  # honours Cancel pressed while preparing
+        engine += f" · {enhancer.label}"
+        if enhancer.warning:
+            warning = f"{warning}; {enhancer.warning}" if warning else enhancer.warning
+
     # ---- pass B: composite every frame and encode
-    progress(p_encode, "Cleaning frames")
+    progress(p_encode, "Cleaning and upscaling frames" if enhancer else "Cleaning frames")
     container, codec_args = (
         ("mp4", ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18"]) if job.preview else media.output_spec(s.ext, settings.get("format", "source"))
     )
-    if job.preview or not settings.get("match_resolution", True):
-        out_size = media.scaled_size(W, H, 1920)  # previews and "don't match" cap at 1080p
+    if enhancer:
+        frame_size = out_size = enhancer.size
+    elif job.preview or not settings.get("match_resolution", True):
+        frame_size, out_size = (W, H), media.scaled_size(W, H, 1920)  # previews and "don't match" cap at 1080p
     else:
-        out_size = (W, H)
+        frame_size = out_size = (W, H)
     keep_audio = settings.get("keep_audio", True) and s.has_audio
     final = out_dir / ("preview.mp4" if job.preview else f"output.{container}")
     tmp = final.with_name(f".tmp_{final.name}")
-    writer = media.FrameWriter(
-        tmp, width=W, height=H, fps=s.fps, container=container, codec_args=codec_args,
-        audio_source=src if keep_audio else None, audio_codec=s.audio_codec,
-        start=seek[0], duration=seek[1], out_size=out_size,
-    )  # fmt: skip
+
+    def open_writer(path: Path, size: tuple[int, int]) -> media.FrameWriter:
+        return media.FrameWriter(
+            path, width=size[0], height=size[1], fps=s.fps, container=container, codec_args=codec_args,
+            audio_source=src if keep_audio else None, audio_codec=s.audio_codec,
+            start=seek[0], duration=seek[1], out_size=size,
+        )  # fmt: skip
+
+    writer = open_writer(tmp, frame_size)
+    # an upscaled full run also keeps a cleaned copy at the original size ("Other resolutions · Original")
+    original_final = out_dir / f"output_original.{container}"
+    original_tmp = original_final.with_name(f".tmp_{original_final.name}")
+    original_writer = open_writer(original_tmp, (W, H)) if enhancer and not job.preview else None
 
     quality = _QualityMeter()
     n = max(1, end - start)
@@ -385,22 +463,82 @@ def _clean(s: _Snapshot, job: CleanJob, progress: _Progress) -> _Stats:
             if k % 6 == 0:
                 quality.sample(crop, cleaned, m)
             frame[box.y0 : box.y1, box.x0 : box.x1] = cleaned
-            writer.write(frame)
+            if original_writer:
+                original_writer.write(frame)
+            writer.write(enhancer.apply(frame) if enhancer else frame)
             frames += 1
             progress(p_encode + (0.98 - p_encode) * k / n)
         writer.close()
+        if original_writer:
+            original_writer.close()
     except Exception:
-        writer.abort()
+        for w in (writer, original_writer):
+            if w:
+                w.abort()
         tmp.unlink(missing_ok=True)
+        original_tmp.unlink(missing_ok=True)
         raise
+    finally:
+        if enhancer:
+            enhancer.release()
 
     if not job.preview:
-        for old in out_dir.glob("output.*"):
-            old.unlink()
+        for pattern in ("output.*", "output_original.*", "export_*"):  # stale results and their exports
+            for old in out_dir.glob(pattern):
+                old.unlink()
+        if original_writer:
+            shutil.move(original_tmp, original_final)
     shutil.move(tmp, final)
     progress(1.0)
     score = quality.score() if fixed_quality is None else fixed_quality
     return _Stats(container, out_size, final.stat().st_size, frames, score, engine, warning)
+
+
+class _Enhancer:
+    """Per-job upscaling state: Real-ESRGAN to the target size, GFPGAN on faces if asked for."""
+
+    def __init__(self, size: tuple[int, int], resolution: str, detail: float, faces: bool, variant: str = "fast"):
+        cfg = get_settings()
+        self.size = size
+        self.detail = detail
+        self.variant = variant if variant in enhance.VARIANTS else "fast"
+        self.upscaler = enhance.Upscaler.get(cfg.models_dir, cfg.enhance_device, cfg.enhance_backend)
+        self.faces: enhance.FaceRestorer | None = None
+        self.track = enhance.FaceTrack()
+        self.warning: str | None = None
+        if faces:
+            try:
+                self.faces = enhance.FaceRestorer.get(cfg.models_dir, cfg.enhance_device)
+            except Exception as exc:  # faces are a bonus; never fail the job over them
+                log.warning("face restoration unavailable: %s", exc)
+                self.warning = f"Face restoration skipped: {exc}"
+        model = "Real-ESRGAN fast" if self.variant == "fast" else "Real-ESRGAN best"
+        self.label = f"{model} upscale to {resolution} ({size[0]}×{size[1]}, {self.upscaler.backend_label})"
+        self.label += " + GFPGAN faces" if self.faces else ""
+
+    @classmethod
+    def create(cls, W: int, H: int, settings: dict) -> "_Enhancer | None":
+        resolution = settings.get("enhance", "original")
+        size = enhance.target_size(W, H, resolution)
+        if size is None:
+            return None
+        return cls(size, resolution, float(settings.get("detail", 0.5)), bool(settings.get("restore_faces", False)),
+                   settings.get("upscaler", "fast"))  # fmt: skip
+
+    def needs_compile(self, h: int, w: int) -> bool:
+        return self.upscaler.needs_compile(h, w, self.variant, self.detail)
+
+    def prepare(self, h: int, w: int) -> None:
+        self.upscaler.prepare(h, w, self.variant, self.detail)
+
+    def apply(self, frame: np.ndarray) -> np.ndarray:
+        up = self.upscaler.upscale(frame, self.size[0], self.size[1], self.detail, self.variant)
+        return self.faces.restore(frame, up, self.track) if self.faces else up
+
+    def release(self) -> None:
+        self.upscaler.release_cache()
+        if self.faces:
+            self.faces.release_cache()
 
 
 def _describe_engine(k: _KeyframeStats, lama: inpaint.LamaFiller, used_gemini: bool) -> tuple[str, str | None]:

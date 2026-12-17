@@ -3,7 +3,7 @@ import { useRef, useState, type DragEvent, type FormEvent } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { Progress, Spinner } from '../components/common'
 import ProjectsTable from '../components/ProjectsTable'
-import { api } from '../lib/api'
+import { api, type Enhance } from '../lib/api'
 import { bytes } from '../lib/format'
 import { useAccount, useDisplayName, useProjects } from '../lib/hooks'
 
@@ -22,11 +22,28 @@ const STEPS = [
     body: 'Temporal inpainting keeps texture and motion consistent, no flicker.',
   },
   {
-    kicker: '03 · Export',
-    title: 'Same resolution, same audio',
-    body: 'Download in the original format or re-encode to H.264 / HEVC.',
+    kicker: '03 · Enhance',
+    title: 'Upscale to 720p or 1080p',
+    body: 'AI super-resolution rebuilds fine detail instead of just stretching pixels.',
+  },
+  {
+    kicker: '04 · Export',
+    title: 'Original audio kept',
+    body: 'Download in the original format or as MP4 (H.264 / HEVC).',
   },
 ]
+
+const ENHANCE_CHOICES: { id: Enhance; label: string }[] = [
+  { id: 'original', label: 'Keep original' },
+  { id: '720p', label: '720p HD' },
+  { id: '1080p', label: '1080p Full HD' },
+]
+const ENHANCE_KEY = 'clearframe.enhance'
+
+function savedEnhance(): Enhance {
+  const v = localStorage.getItem(ENHANCE_KEY)
+  return v === '720p' || v === '1080p' ? v : 'original'
+}
 
 export default function UploadPage() {
   const navigate = useNavigate()
@@ -41,6 +58,12 @@ export default function UploadPage() {
   const [drag, setDrag] = useState(false)
   const [upload, setUpload] = useState<{ name: string; size: number; progress: number } | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [enhance, setEnhanceState] = useState<Enhance>(savedEnhance)
+
+  function setEnhance(v: Enhance) {
+    setEnhanceState(v)
+    localStorage.setItem(ENHANCE_KEY, v)
+  }
 
   const maxBytes = (account?.max_upload_mb ?? 2048) * 1024 * 1024
 
@@ -50,7 +73,7 @@ export default function UploadPage() {
     if (file.size > maxBytes) return setError(`That file is ${bytes(file.size)}; the limit is ${bytes(maxBytes)}.`)
 
     setUpload({ name: file.name, size: file.size, progress: 0 })
-    const { promise, abort } = api.upload(file, (progress) => setUpload((u) => u && { ...u, progress }))
+    const { promise, abort } = api.upload(file, (progress) => setUpload((u) => u && { ...u, progress }), enhance)
     abortRef.current = abort
     try {
       const project = await promise
@@ -68,7 +91,7 @@ export default function UploadPage() {
     setError(null)
     setImporting(true)
     try {
-      const project = await api.importLink(url)
+      const project = await api.importLink(url, enhance)
       navigate(`/projects/${project.id}`)
     } catch (err) {
       setError((err as Error).message)
@@ -87,8 +110,8 @@ export default function UploadPage() {
     <>
       <header className="page-head">
         <div>
-          <h1>Remove a watermark</h1>
-          <p>Upload a Google Flow clip. We find the mark, clean every frame, and keep your audio untouched.</p>
+          <h1>Remove a watermark, sharpen the picture</h1>
+          <p>Upload a Google Flow clip. We find the mark, clean every frame, and can upscale it to 720p or 1080p.</p>
         </div>
         <div className="head-actions">
           <button className="icon-btn" aria-label="Notifications" title="No new notifications">
@@ -179,6 +202,22 @@ export default function UploadPage() {
                 </button>
               </div>
             )}
+            <div className="enhance-choice">
+              <span>Enhance resolution</span>
+              <div className="segmented" role="radiogroup" aria-label="Enhance resolution">
+                {ENHANCE_CHOICES.map((c) => (
+                  <button
+                    key={c.id}
+                    className={enhance === c.id ? 'on' : ''}
+                    onClick={() => setEnhance(c.id)}
+                    role="radio"
+                    aria-checked={enhance === c.id}
+                  >
+                    {c.label}
+                  </button>
+                ))}
+              </div>
+            </div>
           </>
         )}
         {error && <div className="error-text">{error}</div>}

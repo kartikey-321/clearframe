@@ -5,6 +5,8 @@ from pydantic import BaseModel, Field
 
 Model = Literal["fast", "balanced", "studio"]
 OutputFormat = Literal["source", "mp4_h264", "mp4_hevc"]
+Enhance = Literal["original", "720p", "1080p"]
+UpscaleModel = Literal["fast", "best"]
 
 
 class SettingsIn(BaseModel):
@@ -13,11 +15,27 @@ class SettingsIn(BaseModel):
     keep_audio: bool | None = None
     match_resolution: bool | None = None
     format: OutputFormat | None = None
+    enhance: Enhance | None = None
+    upscaler: UpscaleModel | None = None
+    restore_faces: bool | None = None
+    detail: float | None = Field(default=None, ge=0, le=1)
 
 
 class Estimate(BaseModel):
-    credits: float
+    credits: float  # total
     seconds: int
+    clean_credits: float = 0.0
+    upscale_credits: float = 0.0
+    target_width: int | None = None  # None: no upscale (Keep original, or source already that large)
+    target_height: int | None = None
+
+
+class ExportOption(BaseModel):
+    key: str  # "original" | "720p" | ...
+    label: str
+    width: int
+    height: int
+    ready: bool
 
 
 class Detection(BaseModel):
@@ -54,6 +72,7 @@ class ProjectOut(BaseModel):
     detection: Detection | None
     settings: dict
     estimate: Estimate
+    exports: list[ExportOption] = []
 
     preview_status: str | None
     preview_progress: float
@@ -77,6 +96,7 @@ class ProjectOut(BaseModel):
 
 class LinkIn(BaseModel):
     url: str = Field(min_length=8, max_length=2048)
+    enhance: Enhance | None = None
 
 
 class PreviewIn(BaseModel):
@@ -94,6 +114,8 @@ class AccountOut(BaseModel):
     period_start: datetime
     inpaint_engine: str  # "lama" | "gemini" (what Balanced/Studio actually use)
     lama_ready: bool
+    enhance_ready: bool  # Real-ESRGAN weights present
+    faces_ready: bool  # GFPGAN + face detector weights present
     gemini_enabled: bool
     gemini_model: str
     file_ttl_hours: int

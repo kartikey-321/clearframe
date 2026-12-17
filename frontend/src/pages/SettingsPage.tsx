@@ -69,6 +69,26 @@ export default function SettingsPage() {
               <span className="pill pill-red">Missing: run scripts/download_models.sh</span>
             )}
           </dd>
+          <dt>Upscaling</dt>
+          <dd>
+            {account == null ? '—' : account.enhance_ready ? (
+              <>
+                <code>Real-ESRGAN</code> fast (animevideo v3) + best (general v3) ready
+              </>
+            ) : (
+              <span className="pill pill-red">Missing: run scripts/download_models.sh</span>
+            )}
+          </dd>
+          <dt>Face restoration</dt>
+          <dd>
+            {account == null ? '—' : account.faces_ready ? (
+              <>
+                <code>GFPGAN v1.4</code> + RetinaFace ready
+              </>
+            ) : (
+              <span className="pill pill-red">Missing: run scripts/download_models.sh</span>
+            )}
+          </dd>
           <dt>Gemini</dt>
           <dd>
             {account == null ? '—' : account.gemini_enabled ? (
