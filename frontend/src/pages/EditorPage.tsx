@@ -2,8 +2,8 @@ import { Brush, Check, ChevronLeft, Eraser, Pause, Play, SquareDashed, Star, X }
 import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { Progress, Spinner } from '../components/common'
-import { api, ApiError, media, type Enhance, type ModelTier, type Project, type ProjectSettings } from '../lib/api'
-import { detailLabel, pLabel, targetSize } from '../lib/enhance'
+import { api, ApiError, media, type Enhance, type ModelTier, type Project, type ProjectSettings, type UpscaleModel } from '../lib/api'
+import { DETAIL_LEVELS, detailLevel, pLabel, targetSize } from '../lib/enhance'
 import { clock, credits, duration } from '../lib/format'
 import { refreshAccount, useAccount, useProject } from '../lib/hooks'
 
@@ -227,13 +227,6 @@ function Editor({ project: p, setProject, reload, engine, lamaReady, enhanceRead
     }
   }
 
-  const detailTimer = useRef<number | undefined>(undefined)
-  function onDetail(v: number) {
-    setSettings((s) => ({ ...s, detail: v }))
-    window.clearTimeout(detailTimer.current)
-    detailTimer.current = window.setTimeout(() => patchSettings({ detail: v }), 300)
-  }
-
   const paddingTimer = useRef<number | undefined>(undefined)
   function onPadding(v: number) {
     setSettings((s) => ({ ...s, mask_padding: v }))
@@ -264,6 +257,11 @@ function Editor({ project: p, setProject, reload, engine, lamaReady, enhanceRead
     previewRequested.current = true
     setShowPreview(false)
     await run('preview', () => api.preview(p.id, time))
+  }
+
+  async function cancelPreview() {
+    previewRequested.current = false
+    await run('cancel-preview', () => api.cancel(p.id, true))
   }
 
   useEffect(() => {
@@ -314,15 +312,20 @@ function Editor({ project: p, setProject, reload, engine, lamaReady, enhanceRead
             View result
           </Link>
         )}
-        <button className="btn" onClick={preview} disabled={!editable || !det || previewBusy || busyAction !== null}>
-          {previewBusy ? (
-            <>
-              <Spinner size={14} /> Preview {Math.round(p.preview_progress * 100)}%
-            </>
-          ) : (
-            'Preview 5 s'
-          )}
-        </button>
+        {previewBusy ? (
+          <>
+            <span className="pill pill-lg pill-blue">
+              <Spinner size={13} /> Preview {Math.round(p.preview_progress * 100)}%
+            </span>
+            <button className="btn" onClick={cancelPreview} disabled={busyAction !== null}>
+              <X size={14} /> Cancel preview
+            </button>
+          </>
+        ) : (
+          <button className="btn" onClick={preview} disabled={!editable || !det || busyAction !== null}>
+            Preview 5 s
+          </button>
+        )}
         <button className="btn btn-primary" onClick={process} disabled={!editable || !det || busyAction !== null}>
           {busyAction === 'process' ? <Spinner size={14} /> : null}
           {target ? `Clean & upscale to ${pLabel(target[0], target[1])}` : 'Remove watermark'}
@@ -544,7 +547,6 @@ function Editor({ project: p, setProject, reload, engine, lamaReady, enhanceRead
             enhanceReady={enhanceReady}
             facesReady={facesReady}
             onChange={patchSettings}
-            onDetail={onDetail}
           />
 
           <div>
@@ -602,10 +604,14 @@ interface EnhanceCardProps {
   enhanceReady: boolean
   facesReady: boolean
   onChange: (patch: Partial<ProjectSettings>) => void
-  onDetail: (v: number) => void
 }
 
-function EnhanceCard({ p, settings, editable, enhanceReady, facesReady, onChange, onDetail }: EnhanceCardProps) {
+const UPSCALE_MODELS: { id: UpscaleModel; name: string; hint: string }[] = [
+  { id: 'fast', name: 'Fast', hint: 'Light video model · about 2× quicker' },
+  { id: 'best', name: 'Best quality', hint: 'Full model · sharper fine detail' },
+]
+
+function EnhanceCard({ p, settings, editable, enhanceReady, facesReady, onChange }: EnhanceCardProps) {
   const chosen = settings.enhance ?? 'original'
   const target = targetSize(p.width, p.height, chosen)
   const scale = target ? (target[0] * target[1]) / (p.width * p.height) : 1
@@ -642,7 +648,45 @@ function EnhanceCard({ p, settings, editable, enhanceReady, facesReady, onChange
               {target[0]}×{target[1]} · {Number.isInteger(scale) ? scale : scale.toFixed(2)}× upscale
             </strong>
           </div>
-          <label className="field-row">
+          <div className="field-label" style={{ marginTop: 12 }}>
+            Upscaler
+          </div>
+          <div className="res-options compact">
+            {UPSCALE_MODELS.map((m) => (
+              <button
+                key={m.id}
+                className={`res-opt${(settings.upscaler ?? 'fast') === m.id ? ' selected' : ''}`}
+                disabled={!editable}
+                onClick={() => onChange({ upscaler: m.id })}
+                aria-pressed={(settings.upscaler ?? 'fast') === m.id}
+              >
+                <span className="name">{m.name}</span>
+                <span className="dims">{m.hint}</span>
+              </button>
+            ))}
+          </div>
+          {settings.upscaler === 'best' && (
+            <>
+              <div className="field-label" style={{ marginTop: 12 }}>
+                Detail strength
+              </div>
+              <div className="res-options compact">
+                {DETAIL_LEVELS.map((l) => (
+                  <button
+                    key={l.value}
+                    className={`res-opt${detailLevel(settings.detail ?? 0.5) === l.value ? ' selected' : ''}`}
+                    disabled={!editable}
+                    title={l.hint}
+                    onClick={() => onChange({ detail: l.value })}
+                    aria-pressed={detailLevel(settings.detail ?? 0.5) === l.value}
+                  >
+                    <span className="name">{l.name}</span>
+                  </button>
+                ))}
+              </div>
+            </>
+          )}
+          <label className="field-row" style={{ marginTop: 6 }}>
             <span className="field-label" title="Detects faces and restores them with GFPGAN while upscaling">
               Restore faces
             </span>
@@ -654,23 +698,7 @@ function EnhanceCard({ p, settings, editable, enhanceReady, facesReady, onChange
               onChange={(e) => onChange({ restore_faces: e.target.checked })}
             />
           </label>
-          <div className="field-row" style={{ minHeight: 24 }}>
-            <span className="field-label" title="Low: smoother, removes compression noise. High: keeps fine texture and grain.">
-              Detail strength
-            </span>
-            <span className="field-label">{detailLabel(settings.detail ?? 0.5)}</span>
-          </div>
-          <input
-            type="range"
-            className="range"
-            min={0}
-            max={1}
-            step={0.05}
-            value={settings.detail ?? 0.5}
-            disabled={!editable}
-            onChange={(e) => onDetail(+e.target.value)}
-            aria-label="Detail strength"
-          />
+          <div className="caption">Slower: adds about 0.7 s for every frame that shows a face.</div>
           {!enhanceReady && (
             <div className="note red" style={{ marginTop: 10 }}>
               Upscaling model not found. Run <code>scripts/download_models.sh</code> and restart the API.

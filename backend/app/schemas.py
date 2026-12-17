@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field
 Model = Literal["fast", "balanced", "studio"]
 OutputFormat = Literal["source", "mp4_h264", "mp4_hevc"]
 Enhance = Literal["original", "720p", "1080p"]
+UpscaleModel = Literal["fast", "best"]
 
 
 class SettingsIn(BaseModel):
@@ -15,6 +16,7 @@ class SettingsIn(BaseModel):
     match_resolution: bool | None = None
     format: OutputFormat | None = None
     enhance: Enhance | None = None
+    upscaler: UpscaleModel | None = None
     restore_faces: bool | None = None
     detail: float | None = Field(default=None, ge=0, le=1)
 

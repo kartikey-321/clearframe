@@ -1087,6 +1087,14 @@ code {
   color: var(--muted);
   font-size: 11.5px;
 }
+.res-options.compact {
+  grid-template-columns: repeat(auto-fit, minmax(0, 1fr));
+  margin-top: 6px;
+}
+.res-options.compact .res-opt {
+  padding: 7px 6px;
+  text-align: center;
+}
 .upscale-line {
   margin: 12px 0 6px;
   color: var(--muted);

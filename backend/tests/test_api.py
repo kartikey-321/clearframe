@@ -211,3 +211,36 @@ def test_upscale_flow_and_other_resolutions(client, sample):
     # turning enhancement off leaves no upscale charge
     p = client.patch(f"/api/projects/{pid}/settings", json={"enhance": "original"}).json()
     assert p["estimate"]["upscale_credits"] == 0 and p["estimate"]["target_width"] is None
+
+
+def test_cancel_refunds_and_restores(client, sample):
+    from app.services import pipeline
+
+    with sample.open("rb") as fh:
+        pid = client.post("/api/projects", files={"file": ("clip.mp4", fh, "video/mp4")}, data={"enhance": "720p"}).json()["id"]
+    before = wait_for(client, pid, lambda p: p["status"] in ("ready", "needs_review", "failed"))["status"]
+    client.patch(f"/api/projects/{pid}/settings", json={"model": "fast"})
+    assert client.post(f"/api/projects/{pid}/cancel").status_code == 409  # nothing running
+    used = client.get("/api/account").json()["credits_used"]
+
+    # cancelled while still queued (the single worker is busy)
+    pipeline.submit(time.sleep, 2)
+    assert client.post(f"/api/projects/{pid}/process").status_code == 200
+    r = client.post(f"/api/projects/{pid}/cancel")
+    assert r.status_code == 200 and r.json()["stage"] == "Cancelling…"
+    p = wait_for(client, pid, lambda p: p["status"] != "processing")
+    assert p["status"] == before and p["error"] is None and p["stage"] is None
+    assert round(client.get("/api/account").json()["credits_used"] - used, 2) == 0
+
+    # cancelled mid-run
+    assert client.post(f"/api/projects/{pid}/process").status_code == 200
+    wait_for(client, pid, lambda p: p["status"] != "processing" or p["progress"] > 0.05)
+    assert client.post(f"/api/projects/{pid}/cancel").status_code == 200
+    p = wait_for(client, pid, lambda p: p["status"] != "processing")
+    assert p["status"] == before and p["output_ext"] is None
+    assert round(client.get("/api/account").json()["credits_used"] - used, 2) == 0
+    assert not list(pipeline.project_dir(pid).glob(".tmp_*"))
+
+    # a later run is not affected by the earlier cancel
+    assert client.post(f"/api/projects/{pid}/process").status_code == 200
+    assert wait_for(client, pid, lambda p: p["status"] != "processing", timeout=300)["status"] == "done"

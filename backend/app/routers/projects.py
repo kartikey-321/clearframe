@@ -76,7 +76,8 @@ def to_out(p: Project) -> ProjectOut:
             "target_height": target[1] if target else None,
             "seconds": credits.estimate_seconds(p.width, p.height, p.frame_count, p.duration, model,
                                                 exact=bool(det and det.get("method") == "exact"),
-                                                target=target, faces=bool(s.get("restore_faces", True))),  # fmt: skip
+                                                target=target, faces=bool(s.get("restore_faces", False)),
+                                                upscaler=s.get("upscaler", "fast")),  # fmt: skip
         },
         exports=exports(p),
     )
@@ -263,6 +264,7 @@ def preview(project_id: str, body: PreviewIn, db: DB):
     start = min(body.start, max(0.0, p.duration - pipeline.PREVIEW_SECONDS))
     p.preview_status, p.preview_progress, p.preview_start, p.preview_error = "processing", 0.0, start, None
     db.commit()
+    pipeline.arm_cancel(p.id, preview=True)
     pipeline.submit(pipeline.run_clean, pipeline.CleanJob(p.id, preview=True, preview_start=start))
     return to_out(p)
 
@@ -291,7 +293,24 @@ def process(project_id: str, db: DB):
     p.flagged_ranges = []
     p.status, p.stage, p.progress, p.error = Status.PROCESSING, "Queued", 0.0, None
     db.commit()
+    pipeline.arm_cancel(p.id, preview=False)
     pipeline.submit(pipeline.run_clean, pipeline.CleanJob(p.id, charged=cost))
+    return to_out(p)
+
+
+@router.post("/{project_id}/cancel", response_model=ProjectOut)
+def cancel(project_id: str, db: DB, preview: bool = False):
+    """Stop a queued or running clean (or preview with ?preview=true). Credits for it are refunded."""
+    p = get_project(db, project_id)
+    if preview:
+        if p.preview_status != "processing":
+            raise HTTPException(409, "No preview is running")
+    elif p.status != Status.PROCESSING:
+        raise HTTPException(409, "Nothing is processing")
+    else:
+        p.stage = "Cancelling…"
+        db.commit()
+    pipeline.request_cancel(p.id, preview)
     return to_out(p)
 
 
@@ -308,6 +327,7 @@ def flag_frames(project_id: str, body: FlagIn, db: DB):
     p.flagged_ranges = [*(p.flagged_ranges or []), [fa, fb]]
     p.status, p.stage, p.progress, p.error = Status.PROCESSING, "Re-running flagged frames", 0.0, None
     db.commit()
+    pipeline.arm_cancel(p.id, preview=False)
     pipeline.submit(pipeline.run_clean, pipeline.CleanJob(p.id))
     return to_out(p)
 

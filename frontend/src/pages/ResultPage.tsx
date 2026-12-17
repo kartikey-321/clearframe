@@ -1,4 +1,4 @@
-import { ChevronLeft, ChevronsLeftRight, Download, Pause, Play } from 'lucide-react'
+import { ChevronLeft, ChevronsLeftRight, Download, Pause, Play, X } from 'lucide-react'
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { Progress, Spinner } from '../components/common'
@@ -15,7 +15,7 @@ export default function ResultPage() {
   const account = useAccount()
 
   useEffect(() => {
-    if (p?.status === 'done' || p?.status === 'failed') refreshAccount()
+    if (p?.status && p.status !== 'processing') refreshAccount()
   }, [p?.status])
 
   if (!p) return <div style={{ padding: 40 }}>{error ?? 'Loading…'}</div>
@@ -39,7 +39,7 @@ export default function ResultPage() {
           {p.status === 'done' ? (
             <Compare p={p} onFlagged={setProject} />
           ) : (
-            <Pending p={p} />
+            <Pending p={p} onChange={setProject} />
           )}
         </section>
         <aside className="panel">
@@ -50,7 +50,9 @@ export default function ResultPage() {
   )
 }
 
-function Pending({ p }: { p: Project }) {
+function Pending({ p, onChange }: { p: Project; onChange: (p: Project) => void }) {
+  const [cancelling, setCancelling] = useState(false)
+  const [cancelError, setCancelError] = useState<string | null>(null)
   if (p.status === 'failed')
     return (
       <div className="empty" style={{ margin: 'auto', maxWidth: 520 }}>
@@ -60,13 +62,38 @@ function Pending({ p }: { p: Project }) {
         <Link to={`/projects/${p.id}`}>Back to the editor</Link>
       </div>
     )
+  if (p.status !== 'processing')
+    return (
+      <div className="empty" style={{ margin: 'auto', maxWidth: 520 }}>
+        <h2 style={{ color: 'var(--text)', marginBottom: 8 }}>{cancelling ? 'Cancelled' : 'Not processed yet'}</h2>
+        {cancelling && <p>The run was stopped and its credits were refunded.</p>}
+        <Link to={`/projects/${p.id}`}>Back to the editor</Link>
+      </div>
+    )
+
+  async function cancel() {
+    setCancelling(true)
+    setCancelError(null)
+    try {
+      onChange(await api.cancel(p.id))
+    } catch (e) {
+      setCancelling(false)
+      setCancelError((e as Error).message)
+    }
+  }
+
+  const stopping = cancelling || p.stage === 'Cancelling…'
   return (
     <div style={{ margin: 'auto', width: 420, textAlign: 'center' }}>
       <Spinner size={28} />
-      <h2 style={{ margin: '14px 0 6px' }}>Removing the watermark…</h2>
+      <h2 style={{ margin: '14px 0 6px' }}>{p.estimate.target_width ? 'Cleaning and upscaling…' : 'Removing the watermark…'}</h2>
       <p style={{ color: 'var(--muted)', marginTop: 0 }}>{p.stage ?? 'Queued'}</p>
       <Progress value={p.progress} />
       <p style={{ color: 'var(--muted)', fontSize: 13 }}>{Math.round(p.progress * 100)}% · you can leave this page; it keeps running.</p>
+      <button className="btn" onClick={cancel} disabled={stopping}>
+        {stopping ? <Spinner size={14} /> : <X size={14} />} {stopping ? 'Cancelling…' : 'Cancel'}
+      </button>
+      {cancelError && <div className="note red" style={{ marginTop: 10 }}>{cancelError}</div>}
     </div>
   )
 }

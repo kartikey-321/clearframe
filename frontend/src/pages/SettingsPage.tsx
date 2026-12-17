@@ -73,7 +73,7 @@ export default function SettingsPage() {
           <dd>
             {account == null ? '—' : account.enhance_ready ? (
               <>
-                <code>Real-ESRGAN general v3</code> ready
+                <code>Real-ESRGAN</code> fast (animevideo v3) + best (general v3) ready
               </>
             ) : (
               <span className="pill pill-red">Missing: run scripts/download_models.sh</span>

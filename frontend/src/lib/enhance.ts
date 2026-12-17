@@ -37,6 +37,17 @@ export function enhanceLabel(p: Project): string {
   return '—'
 }
 
+export const DETAIL_LEVELS: { value: number; name: string; hint: string }[] = [
+  { value: 0.2, name: 'Low', hint: 'Smoother, removes compression noise' },
+  { value: 0.5, name: 'Medium', hint: 'Balanced' },
+  { value: 0.8, name: 'High', hint: 'Keeps fine texture and grain' },
+]
+
+/** Nearest of the three detail levels (mirrors backend enhance.quantize_detail). */
+export function detailLevel(d: number): number {
+  return DETAIL_LEVELS.reduce((a, b) => (Math.abs(b.value - d) < Math.abs(a.value - d) ? b : a)).value
+}
+
 export function detailLabel(d: number): string {
-  return d < 0.34 ? 'Low' : d > 0.66 ? 'High' : 'Medium'
+  return DETAIL_LEVELS.find((l) => l.value === detailLevel(d))!.name
 }

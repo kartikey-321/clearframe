@@ -134,7 +134,7 @@ class StyleGAN2GeneratorCSFT(nn.Module):
             out = conv1(out, latent[:, i], n1)
             if i < len(conditions):
                 if self.sft_half:
-                    same, sft = torch.split(out, int(out.size(1) // 2), dim=1)
+                    same, sft = torch.chunk(out, 2, dim=1)
                     out = torch.cat([same, sft * conditions[i - 1] + conditions[i]], dim=1)
                 else:
                     out = out * conditions[i - 1] + conditions[i]

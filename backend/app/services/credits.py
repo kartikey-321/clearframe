@@ -12,8 +12,9 @@ from ..models import UsageEvent
 
 RATES = {"fast": 1.0, "balanced": 2.0, "studio": 5.0}  # credits per minute of video
 UPSCALE_RATES = {"720p": 2.0, "1080p": 3.0}  # extra credits per minute for AI upscaling
-UPSCALE_SEC_PER_PX = 1.9e-6  # Real-ESRGAN compact on an M2 GPU, per *input* pixel
-FACE_SEC_PER_FRAME = 0.25  # face detection, plus GFPGAN when a face is present (amortised)
+# Real-ESRGAN on the Apple Neural Engine (Core ML), per *input* pixel, incl. tiling + resize (measured on M2)
+UPSCALE_SEC_PER_PX = {"fast": 0.45e-6, "best": 0.75e-6}
+FACE_SEC_PER_FRAME = 0.5  # face detection, plus GFPGAN (~0.7 s per face) when one is present (amortised)
 
 # Seconds between model-filled keyframes, and a cap per job, per engine.
 # Local LaMa is cheap enough to run densely; Gemini is rate-limited and billed per image.
@@ -62,19 +63,20 @@ def upscale_cost(duration_s: float, target: tuple[int, int] | None, resolution: 
     return round(duration_s / 60.0 * UPSCALE_RATES.get(resolution, 0.0), 2)
 
 
-def upscale_seconds(width: int, height: int, frame_count: int, target: tuple[int, int] | None, faces: bool) -> float:
+def upscale_seconds(width: int, height: int, frame_count: int, target: tuple[int, int] | None, faces: bool,
+                    upscaler: str = "fast") -> float:  # fmt: skip
     if target is None:
         return 0.0
-    per_frame = UPSCALE_SEC_PER_PX * width * height + 0.03 * (target[0] * target[1] / 1e6) + (FACE_SEC_PER_FRAME if faces else 0)
+    per_frame = UPSCALE_SEC_PER_PX.get(upscaler, UPSCALE_SEC_PER_PX["fast"]) * width * height + 0.03 * (target[0] * target[1] / 1e6) + (FACE_SEC_PER_FRAME if faces else 0)
     return frame_count * per_frame
 
 
 def estimate_seconds(width: int, height: int, frame_count: int, duration: float, model: str, exact: bool = False,
-                     target: tuple[int, int] | None = None, faces: bool = False) -> int:  # fmt: skip
+                     target: tuple[int, int] | None = None, faces: bool = False, upscaler: str = "fast") -> int:  # fmt: skip
     """Rough wall-clock estimate on an Apple-silicon laptop."""
     engine = engine_for(model)
     per_frame = 0.03 * (width * height / 1e6) + 0.03  # decode + composite + encode (measured on M2)
-    extra = upscale_seconds(width, height, frame_count, target, faces)
+    extra = upscale_seconds(width, height, frame_count, target, faces, upscaler)
     if exact:  # Flow sparkle: reverse alpha blending, no model calls
         return max(3, int(round(frame_count * per_frame + extra)))
     keys = keyframe_count(duration, model, engine)

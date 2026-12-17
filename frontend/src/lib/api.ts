@@ -11,6 +11,8 @@ export type Status =
 export type ModelTier = 'fast' | 'balanced' | 'studio'
 export type OutputFormat = 'source' | 'mp4_h264' | 'mp4_hevc'
 export type Enhance = 'original' | '720p' | '1080p'
+/** fast: Real-ESRGAN's light video model · best: the full general model (+ detail strength) */
+export type UpscaleModel = 'fast' | 'best'
 
 export interface ProjectSettings {
   model: ModelTier
@@ -20,8 +22,9 @@ export interface ProjectSettings {
   format: OutputFormat
   /** AI upscale after cleaning */
   enhance: Enhance
+  upscaler: UpscaleModel
   restore_faces: boolean
-  /** upscaler detail strength, 0 (smooth) … 1 (keep fine texture) */
+  /** detail strength for the "best" upscaler: 0.2 (Low) · 0.5 (Medium) · 0.8 (High) */
   detail: number
 }
 
@@ -158,6 +161,9 @@ export const api = {
   preview: (id: string, start: number) =>
     request<Project>(`/api/projects/${id}/preview`, { method: 'POST', ...json({ start }) }),
   process: (id: string) => request<Project>(`/api/projects/${id}/process`, { method: 'POST' }),
+  /** Stop a queued/running clean (refunded) or, with preview=true, the running preview. */
+  cancel: (id: string, preview = false) =>
+    request<Project>(`/api/projects/${id}/cancel${preview ? '?preview=true' : ''}`, { method: 'POST' }),
   flag: (id: string, start: number, end: number) =>
     request<Project>(`/api/projects/${id}/flag`, { method: 'POST', ...json({ start, end }) }),
   importLink: (url: string, enhance: Enhance) =>

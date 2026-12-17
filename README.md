@@ -15,9 +15,19 @@ Remove the visible Google Flow watermark from video clips you own, and optionall
    - **Tiers:** Fast uses a keyframe every 1 s, Balanced every 0.5 s, and Studio every 0.25 s. With Gemini, Balanced and Studio use every 2 s and 0.75 s, to limit API cost.
    - **Frames in between** take texture from the nearest model keyframes and lighting from the current frame. They also get a light temporal blend so they don't flicker.
 4. **Enhance resolution (optional).** After a frame is cleaned it can be upscaled to 720p or 1080p. The short side becomes 720 or 1080 px, the aspect ratio is kept, and near-16:9 sources snap to 1280×720 / 1920×1080. This runs after cleaning, so the watermark models are not affected.
-   - **Real-ESRGAN** `realesr-general-x4v3`, a compact model for real-world video, upscales 4× on the Apple GPU. The result is then resampled to the exact target size. 720p frames are processed in overlapping tiles, which is faster on an 8 GB Mac. On an M2 it takes about 0.8 s per 480p frame and about 2.4 s per 720p frame.
-   - **Detail strength** blends in its weak-denoise twin (`realesr-general-wdn-x4v3`), the same way Real-ESRGAN's own `-dn` option works. Low gives a smoother result with less compression noise; High keeps fine texture and grain.
-   - **Restore faces** (on by default) uses RetinaFace (facexlib) to find faces in the cleaned frame. GFPGAN v1.4 restores each aligned 512×512 face, which is then blended into the upscaled frame. Detection jitter is smoothed between frames and GFPGAN's noise is fixed, so faces don't shimmer. GFPGAN's network is re-implemented in `app/services/gfpgan_arch.py`, which avoids depending on `basicsr` (it no longer imports on current torchvision).
+   - **Upscaler model.** There are two Real-ESRGAN models, both 4× followed by a resample to the exact target size:
+     - **Fast** (default) is `realesr-animevideov3`, Real-ESRGAN's light video model with 16 layers. On real footage it rebuilds edges about as well as the full model, with slightly less fine texture.
+     - **Best quality** is `realesr-general-x4v3`, the full real-world model with 32 layers. It has a **Detail strength** setting (Low / Medium / High) that blends in its weak-denoise twin (`realesr-general-wdn-x4v3`), the same way Real-ESRGAN's own `-dn` option works. Low is smoother with less compression noise; High keeps grain.
+   - **Neural Engine.** On a Mac the upscaler runs on the Apple Neural Engine through Core ML (`coremltools`), in fp16, about 3× faster than the GPU through PyTorch. Core ML needs fixed input shapes, so frames are cut into equal overlapping tiles. A model is compiled once per video size and model choice, which takes about 5–10 s and is shown as "Preparing the upscaler". It is then cached in `backend/models/coreml/`. If Core ML fails, the job falls back to PyTorch on the GPU.
+   - **Speed** on an M2, per frame:
+
+     | | Fast | Best | Old GPU path (Best) |
+     | --- | --- | --- | --- |
+     | 480p → 1080p | 0.18 s | 0.27 s | 0.84 s |
+     | 720p → 1080p | 0.50 s | 0.80 s | 2.0 s |
+
+     A 4 s, 30 fps 480p clip upscales to 1080p in about 27 s with Fast (it took 169 s on the old GPU path).
+   - **Restore faces** (off by default, because it adds about 0.7 s for every frame with a face) uses RetinaFace (facexlib) to find faces in the cleaned frame. GFPGAN v1.4 restores each aligned 512×512 face, which is then blended into the upscaled frame. Detection jitter is smoothed between frames and GFPGAN's noise is fixed, so faces don't shimmer. GFPGAN's network is re-implemented in `app/services/gfpgan_arch.py`, which avoids depending on `basicsr` (it no longer imports on current torchvision).
    - **Other resolutions:** an upscaled run also saves a cleaned copy at the original size. Smaller sizes, such as 720p from a 1080p result, are made on request by downscaling the result with ffmpeg, which takes a few seconds and costs no extra credits.
    - **Cost:** 2 credits per minute for 720p and 3 for 1080p, on top of the cleaning tier.
 5. **Export.** Frames are piped back through ffmpeg, which re-encodes to the source format (or H.264 / HEVC). The audio stream is copied untouched whenever the container allows.
@@ -28,7 +38,7 @@ Invisible provenance data such as SynthID is not touched. Media files are delete
 
 ```bash
 brew install postgresql@16 uv ffmpeg node
-./scripts/download_models.sh   # LaMa + Real-ESRGAN + GFPGAN/RetinaFace, ~640 MB, checksum-verified
+./scripts/download_models.sh   # LaMa + Real-ESRGAN + GFPGAN/RetinaFace, ~645 MB, checksum-verified
                                # (--no-faces skips the two face models, ~440 MB)
 ```
 
@@ -84,7 +94,8 @@ cd frontend && npm run build && npm run lint
 | `LAMA_DEVICE` | `auto` | `mps` (Apple GPU), `cpu`, or `auto` |
 | `LAMA_MAX_SIDE` | `768` | Crops larger than this are downscaled before going into LaMa |
 | `MODELS_DIR` | `backend/models` | Where the upscaling and face models are read from |
-| `ENHANCE_DEVICE` | `auto` | `auto` (Apple GPU if available), `mps` or `cpu` for upscaling and face restoration |
+| `ENHANCE_DEVICE` | `auto` | `auto` (Apple GPU if available), `mps` or `cpu` for face restoration and the PyTorch upscaler fallback |
+| `ENHANCE_BACKEND` | `auto` | `auto` runs the upscaler on the Neural Engine via Core ML on a Mac; `torch` forces PyTorch |
 | `GEMINI_API_KEY` | empty | Needed only when `INPAINT_ENGINE=gemini` |
 | `GEMINI_IMAGE_MODEL` | `gemini-2.5-flash-image` | Model for Balanced |
 | `GEMINI_STUDIO_MODEL` | `gemini-2.5-flash-image` | Model for Studio and flagged-frame re-runs |
@@ -106,11 +117,12 @@ cd frontend && npm run build && npm run lint
 | `POST` | `/api/projects` | Upload a video (multipart `file`, optional `enhance` = `720p` / `1080p`), then detection starts |
 | `POST` | `/api/projects/from-url` | Import from a link (`{"url": …, "enhance": …}`), then detection starts |
 | `GET` | `/api/projects` / `/api/projects/{id}` | List or read projects (poll this for progress) |
-| `PATCH` | `/api/projects/{id}/settings` | Change model, mask padding, audio, format, or enhancement (`enhance`, `restore_faces`, `detail`) |
+| `PATCH` | `/api/projects/{id}/settings` | Change model, mask padding, audio, format, or enhancement (`enhance`, `upscaler` = `fast` / `best`, `restore_faces`, `detail`) |
 | `POST` | `/api/projects/{id}/detect` | Re-run auto-detect |
 | `GET/PUT` | `/api/projects/{id}/mask` | Read or replace the mask (PNG) |
 | `POST` | `/api/projects/{id}/preview` | Clean a 5-second preview from `start` |
 | `POST` | `/api/projects/{id}/process` | Charge credits and clean the full video |
+| `POST` | `/api/projects/{id}/cancel` | Stop a queued or running clean (credits are refunded; the previous result, if any, is kept). Add `?preview=true` to stop a running preview |
 | `POST` | `/api/projects/{id}/flag` | Re-run a time range with Studio at no extra cost |
 | `GET` | `/api/projects/{id}/output?download=true` | Download the result |
 | `POST` | `/api/projects/{id}/exports/{key}` | Prepare another resolution of an upscaled result (`720p` or `original`) |

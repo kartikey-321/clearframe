@@ -2,7 +2,8 @@
 # Download the local models into backend/models/ (all git-ignored), verifying each checksum.
 #
 #   big-lama.pt                    ~196 MB  watermark inpainting (LaMa, Apache-2.0; IOPaint TorchScript export)
-#   realesr-general-x4v3.pth         ~5 MB  resolution enhancement (Real-ESRGAN, BSD-3-Clause)
+#   realesr-animevideov3.pth         ~2 MB  "Fast" upscaler (Real-ESRGAN light video model, BSD-3-Clause)
+#   realesr-general-x4v3.pth         ~5 MB  "Best quality" upscaler (Real-ESRGAN general model, BSD-3-Clause)
 #   realesr-general-wdn-x4v3.pth     ~5 MB  "detail strength" twin of the above
 #   GFPGANv1.4.pth                 ~333 MB  face restoration while upscaling (GFPGAN, Apache-2.0)
 #   detection_Resnet50_Final.pth   ~104 MB  face detector for GFPGAN (RetinaFace via facexlib, MIT)
@@ -41,6 +42,9 @@ fetch() {
 fetch big-lama.pt \
   https://github.com/Sanster/models/releases/download/add_big_lama/big-lama.pt \
   md5 e3aa4aaa15225a33ec84f9f4bc47e500
+fetch realesr-animevideov3.pth \
+  https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-animevideov3.pth \
+  sha256 b8a8376811077954d82ca3fcf476f1ac3da3e8a68a4f4d71363008000a18b75d
 fetch realesr-general-x4v3.pth \
   https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-general-x4v3.pth \
   sha256 8dc7edb9ac80ccdc30c3a5dca6616509367f05fbc184ad95b731f05bece96292
