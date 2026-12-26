@@ -238,3 +238,76 @@ def test_other_marks_are_not_treated_as_the_sparkle(icon_sample, sample):
     for clip in (icon_sample, sample):
         d = detect.detect(clip, media.probe(clip)).info
         assert d.get("method", "inpaint") != "exact"
+
+
+def _shrunk_flow_clips(tmp: Path, w: int = 640, h: int = 360, crf: str = "23") -> tuple[Path, Path]:
+    """A 720p Flow clip shrunk to (w, h) and re-encoded, the way 360p copies are made, plus the same without the mark."""
+    import subprocess
+
+    from tests.make_sample import background, render_flow_sparkle, texture
+
+    alpha = render_flow_sparkle(FW, FH)[..., None]
+    tex = texture(FW, FH)
+    out = []
+    for name, marked in (("marked", True), ("clean", False)):
+        path = tmp / f"shrunk_{name}.mp4"
+        p = subprocess.Popen([media.FFMPEG, "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{FW}x{FH}", "-r", "24",
+                              "-i", "-", "-vf", f"scale={w}:{h}:flags=bicubic", "-c:v", "libx264", "-crf", crf, "-pix_fmt", "yuv420p",
+                              str(path)], stdin=subprocess.PIPE)  # fmt: skip
+        for i in range(36):
+            img = background(i / 24, FW, FH, tex)
+            if marked:
+                img = alpha * 255 + (1 - alpha) * img
+            p.stdin.write(np.clip(np.rint(img), 0, 255).astype(np.uint8).tobytes())
+        p.stdin.close()
+        assert p.wait() == 0
+        out.append(path)
+    return out[0], out[1]
+
+
+def test_shrunk_360p_sparkle_removed_exactly_and_keeps_texture(tmp_path):
+    """360p copies of Flow clips: the small star is still recognised (no fallback to AI fill), and
+    removing it leaves no outline behind."""
+    from app.services import sparkle
+
+    marked, clean = _shrunk_flow_clips(tmp_path)
+    info = media.probe(marked)
+    d = detect.detect(marked, info).info
+    assert d["method"] == "exact"
+    s = sparkle.Sparkle.from_dict(d["sparkle"])
+    assert sparkle.is_shrunk(s) and abs(s.alpha - sparkle.FLOW_ALPHA) < 0.01
+    assert s.alpha * sparkle.CHROMA_MIN <= s.chroma_alpha <= s.alpha
+
+    W, H = info.width, info.height
+    x0, y0, x1, y1 = sparkle.bbox(s, W, H)
+    cov = sparkle.sparkle_coverage((y1 - y0, x1 - x0), s, x0, y0)
+    ccov = sparkle.chroma_coverage(cov, s.chroma_blur)
+    star = cov > 0.02
+    mean_err, p99 = [], []
+    for a, b in zip(media.iter_frames(marked, W, H), media.iter_frames(clean, W, H)):
+        truth = b[y0:y1, x0:x1].astype(np.float32)
+        err = np.abs(sparkle.remove(a[y0:y1, x0:x1], cov, s.alpha, None, s.chroma_alpha, ccov).astype(np.float32) - truth)[star]
+        mean_err.append(err.mean())
+        p99.append(np.percentile(err, 99))
+    # the mark itself is ~40 levels; two encodes of the same clean video already differ by ~1.5
+    assert np.mean(mean_err) < 3.0, np.mean(mean_err)
+    assert np.mean(p99) < 12, np.mean(p99)
+
+
+def test_edge_cleanup_keeps_texture():
+    """The hairline clean-up touches only the star's partly covered edge pixels, and keeps texture there."""
+    from scipy import ndimage
+
+    from app.services import sparkle
+
+    for r in (11.97, 23.94):  # 360p and 720p stars
+        cov = sparkle.coverage((120, 120), 60, 60, r)
+        star = cov > 0.01
+        assert (sparkle.seam(cov) > 0).sum() < 0.4 * star.sum()  # was 82% (360p) and 47% (720p)
+    rng = np.random.default_rng(1)
+    scene = np.clip(ndimage.gaussian_filter(rng.normal(120, 40, (120, 120, 3)), (0.7, 0.7, 0)), 0, 255).astype(np.float32)
+    cov = sparkle.coverage((120, 120), 60, 60, 23.94)
+    marked = np.clip(np.rint(0.3 * cov[..., None] * 255 + (1 - 0.3 * cov[..., None]) * scene), 0, 255).astype(np.uint8)
+    out = sparkle.remove(marked, cov, 0.3).astype(np.float32)
+    grad = lambda g: np.hypot(ndimage.sobel(g, 0), ndimage.sobel(g, 1))[cov > 0.01].mean()  # noqa: E731
+    assert grad(out.mean(-1)) > 0.88 * grad(scene.mean(-1))  # wide-band smoothing kept only 80%
