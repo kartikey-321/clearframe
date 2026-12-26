@@ -103,3 +103,46 @@ def test_no_faces_leaves_upscale_untouched():
     up = enhance.Upscaler.get(MODELS).upscale(lo, 1280, 720)
     out = enhance.FaceRestorer.get(MODELS).restore(lo, up, enhance.FaceTrack())
     assert np.array_equal(out, up)
+
+
+def test_small_face_mask_weights_by_size():
+    """Small faces get full protection, it fades out by SMALL_FACE_MAX, and big faces are left alone."""
+    boxes = np.array([[100, 100, 115, 118, 0.9],  # 15 px: fully protected
+                      [300, 100, 334, 140, 0.9],  # 34 px: partly
+                      [500, 100, 560, 170, 0.99]], np.float32)  # 60 px: untouched  # fmt: skip
+    mask, (x0, y0, x1, y1) = enhance.small_face_mask(boxes, (720, 1280), 2.0, 2.0)
+    at = lambda x, y: mask[int(y * 2) - y0, int(x * 2) - x0]  # noqa: E731  (source coords)
+    assert at(107.5, 109) == pytest.approx(1.0)
+    assert 0.3 < at(317, 120) < 0.7
+    assert x1 <= 560 * 2  # the big face isn't even in the region
+    assert at(107.5, 140) == 0  # soft edge ends a little outside the face
+    assert enhance.small_face_mask(boxes[2:], (720, 1280), 2.0, 2.0) is None
+    assert enhance.small_face_mask(boxes[:1], (720, 1280), 2.0, 2.0, skip_from=10) is None  # GFPGAN takes it
+
+
+def test_small_face_guard_eases_sharpening_only_on_faces():
+    class FakeDetector:
+        calls = 0
+
+        def detect(self, rgb, min_score):
+            FakeDetector.calls += 1
+            return np.array([[100, 100, 116, 118, 0.9, *([0] * 10)]], np.float32)
+
+    src = _scene(360, 640)
+    gentle = np.asarray(Image.fromarray(src).resize((1280, 720), Image.Resampling.BICUBIC)).astype(np.float32)
+    up = np.clip(gentle + np.random.default_rng(0).normal(0, 30, gentle.shape), 0, 255).astype(np.uint8)  # "over-sharpened"
+    guard = enhance.SmallFaceGuard(FakeDetector())
+    try:
+        outs = []
+        for _ in range(4):
+            guard.start(src)
+            outs.append(guard.apply(src, up))
+    finally:
+        guard.close()
+    assert FakeDetector.calls == 2  # frames 0 and 3; frames 1-2 reuse the boxes
+    out = outs[1].astype(np.float32)
+    face = (slice(210, 226), slice(208, 224))
+    before, after = np.abs(up[face] - gentle[face]).mean(), np.abs(out[face] - gentle[face]).mean()
+    assert after < 0.4 * before  # mostly the natural resize on the face...
+    assert after > 0.1 * before  # ...keeping a little of the sharpening
+    assert np.array_equal(outs[1][:150], up[:150]) and np.array_equal(outs[1][:, 400:], up[:, 400:])  # rest untouched

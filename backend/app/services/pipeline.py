@@ -514,6 +514,12 @@ class _Enhancer:
             except Exception as exc:  # faces are a bonus; never fail the job over them
                 log.warning("face restoration unavailable: %s", exc)
                 self.warning = f"Face restoration skipped: {exc}"
+        self.guard: enhance.SmallFaceGuard | None = None
+        try:  # keeps small faces natural; needs only the face detector, not GFPGAN
+            detector = enhance.FaceDetector.get(cfg.models_dir, cfg.enhance_device)
+            self.guard = enhance.SmallFaceGuard(detector, skip_from=enhance.MIN_FACE_PX if self.faces else None)
+        except Exception as exc:
+            log.warning("small-face protection unavailable: %s", exc)
         model = "Real-ESRGAN fast" if self.variant == "fast" else "Real-ESRGAN best"
         self.label = f"{model} upscale to {resolution} ({size[0]}×{size[1]}, {self.upscaler.backend_label})"
         self.label += " + GFPGAN faces" if self.faces else ""
@@ -534,10 +540,16 @@ class _Enhancer:
         self.upscaler.prepare(h, w, self.variant, self.detail)
 
     def apply(self, frame: np.ndarray) -> np.ndarray:
+        if self.guard:
+            self.guard.start(frame)  # face detection on the GPU while the Neural Engine upscales
         up = self.upscaler.upscale(frame, self.size[0], self.size[1], self.detail, self.variant)
-        return self.faces.restore(frame, up, self.track) if self.faces else up
+        if self.faces:
+            up = self.faces.restore(frame, up, self.track)
+        return self.guard.apply(frame, up) if self.guard else up
 
     def release(self) -> None:
+        if self.guard:
+            self.guard.close()
         self.upscaler.release_cache()
         if self.faces:
             self.faces.release_cache()

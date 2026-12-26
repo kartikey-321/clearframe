@@ -35,6 +35,14 @@ MIN_FACE_PX = 24  # faces smaller than this (in the source) are left to the upsc
 DETECT_MAX_SIDE = 640  # face detection runs on a copy at most this large
 MAX_FACES = 6
 
+# Small faces: a GAN upscaler can't rebuild a face only ~10-40 px tall, so it invents hard eyes, brows and mouths
+# (they look distorted). Over such faces the output is blended back toward a plain bicubic resize, softly.
+SMALL_FACE_FULL = 20  # faces up to this size (shorter box side, source px) get full protection...
+SMALL_FACE_MAX = 48  # ...fading to none at this size, where the upscaler (or GFPGAN) does well
+SMALL_FACE_KEEP = 0.25  # share of the upscaler's sharpening kept on a protected face
+SMALL_FACE_SCORE = 0.6  # detector confidence for small faces (they score lower than big ones)
+SMALL_FACE_EVERY = 3  # detect on every 3rd frame and reuse the boxes in between (faces move little in 3 frames)
+
 # FFHQ 5-point template for 512x512 aligned faces (eyes, nose, mouth corners), as used by GFPGAN
 FACE_TEMPLATE = np.array(
     [[192.98138, 239.94708], [318.90277, 240.1936], [256.63416, 314.01935], [201.26117, 371.41043], [313.08905, 371.15118]],
@@ -377,22 +385,138 @@ class FaceTrack:
         return out
 
 
-class FaceRestorer:
-    _instances: dict[tuple[str, str], "FaceRestorer"] = {}
+class FaceDetector:
+    """Shared RetinaFace detector (thread-safe): face boxes, scores and 5-point landmarks."""
+
+    _instances: dict[tuple[str, str], "FaceDetector"] = {}
     _create_lock = threading.Lock()
 
     def __init__(self, model_dir: Path, device: str):
         import torch
         from facexlib.detection import init_detection_model
 
-        from .gfpgan_arch import GFPGANv1Clean
-
         self.torch = torch
         self.device = _device(device)
         if not (model_dir / DETECTOR_FILE).exists():
             raise EnhanceUnavailable(f"Face detector not found in {model_dir}. Run scripts/download_models.sh")
         # facexlib only downloads if the file is missing from model_rootpath; it is present (checked above)
-        self.detector = init_detection_model("retinaface_resnet50", half=False, device=self.device, model_rootpath=str(model_dir))
+        self.net = init_detection_model("retinaface_resnet50", half=False, device=self.device, model_rootpath=str(model_dir))
+        self._lock = threading.Lock()
+
+    @classmethod
+    def get(cls, model_dir: Path, device: str = "auto") -> "FaceDetector":
+        key = (str(model_dir), str(_device(device)))
+        with cls._create_lock:
+            if key not in cls._instances:
+                cls._instances[key] = cls(model_dir, device)
+            return cls._instances[key]
+
+    def detect(self, rgb: np.ndarray, min_score: float) -> np.ndarray:
+        """(n, 15) rows: x1, y1, x2, y2, score, then 5 landmarks (x, y)."""
+        with self._lock, self.torch.inference_mode():
+            dets = self.net.detect_faces(np.ascontiguousarray(rgb[..., ::-1]), min_score)  # facexlib expects BGR
+        return np.asarray(dets, np.float32).reshape(-1, 15) if dets is not None and len(dets) else np.zeros((0, 15), np.float32)
+
+
+class SmallFaceGuard:
+    """Per-job: keeps small faces natural by easing the upscaler's sharpening off them.
+
+    Detection runs on the GPU in a background thread while the frame is upscaled on the
+    Neural Engine, so it costs little time. The protection mask is soft-edged and a bit
+    larger than each face, so reusing boxes for a couple of frames doesn't show.
+    """
+
+    def __init__(self, detector: FaceDetector, skip_from: float | None = None):
+        from concurrent.futures import ThreadPoolExecutor
+
+        self.detector = detector
+        self.skip_from = skip_from  # faces at least this big are handled by GFPGAN instead
+        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="faces")
+        self._pending = None
+        self._boxes = np.zeros((0, 5), np.float32)
+        self._n = 0
+
+    def start(self, src: np.ndarray) -> None:
+        """Call before upscaling `src`: starts detection on frames that get one."""
+        if self._n % SMALL_FACE_EVERY == 0:
+            self._pending = self._pool.submit(self.detector.detect, src.copy(), SMALL_FACE_SCORE)
+        self._n += 1
+
+    def apply(self, src: np.ndarray, up: np.ndarray) -> np.ndarray:
+        """Blend `up` (upscaled `src`) toward a plain resize over small faces."""
+        import cv2
+
+        if self._pending is not None:
+            try:
+                self._boxes = self._pending.result()[:, :5]
+            except Exception:
+                log.exception("small-face detection failed; leaving faces to the upscaler")
+                self._boxes = np.zeros((0, 5), np.float32)
+            self._pending = None
+        if not len(self._boxes):
+            return up
+        h, w = src.shape[:2]
+        H2, W2 = up.shape[:2]
+        mask = small_face_mask(self._boxes, (H2, W2), W2 / w, H2 / h, self.skip_from)
+        if mask is None:
+            return up
+        x0, y0, x1, y1 = mask[1]
+        m = mask[0][..., None]
+        gentle = cv2.resize(src, (W2, H2), interpolation=cv2.INTER_CUBIC)[y0:y1, x0:x1].astype(np.float32)
+        region = up[y0:y1, x0:x1].astype(np.float32)
+        out = up.copy()
+        out[y0:y1, x0:x1] = np.clip(np.rint(region - m * (1 - SMALL_FACE_KEEP) * (region - gentle)), 0, 255).astype(np.uint8)
+        return out
+
+    def close(self) -> None:
+        self._pool.shutdown(wait=False, cancel_futures=True)
+
+
+def small_face_mask(boxes: np.ndarray, shape: tuple[int, int], sx: float, sy: float, skip_from: float | None = None):
+    """Soft protection mask over small faces, cropped to their bounding region: (mask, (x0, y0, x1, y1)) or None.
+
+    Each face gets an ellipse ~1.4x its box with a smooth edge, weighted 1 for faces up to
+    SMALL_FACE_FULL px and fading to 0 at SMALL_FACE_MAX px (source pixels).
+    """
+    H2, W2 = shape
+    faces = []
+    for x1, y1, x2, y2, *_ in boxes:
+        size = min(x2 - x1, y2 - y1)
+        if skip_from is not None and size >= skip_from:
+            continue
+        weight = float(np.clip((SMALL_FACE_MAX - size) / (SMALL_FACE_MAX - SMALL_FACE_FULL), 0.0, 1.0))
+        if weight > 0:
+            faces.append(((x1 + x2) / 2 * sx, (y1 + y2) / 2 * sy, (x2 - x1) * 0.7 * sx, (y2 - y1) * 0.65 * sy, weight))
+    if not faces:
+        return None
+    reach = 1.35
+    x0 = int(max(0, min(cx - rx * reach for cx, _, rx, _, _ in faces)))
+    y0 = int(max(0, min(cy - ry * reach for _, cy, _, ry, _ in faces)))
+    x1 = int(min(W2, np.ceil(max(cx + rx * reach for cx, _, rx, _, _ in faces))))
+    y1 = int(min(H2, np.ceil(max(cy + ry * reach for _, cy, _, ry, _ in faces))))
+    if x1 <= x0 or y1 <= y0:
+        return None
+    ys, xs = np.mgrid[y0:y1, x0:x1].astype(np.float32)
+    mask = np.zeros((y1 - y0, x1 - x0), np.float32)
+    for cx, cy, rx, ry, weight in faces:
+        r = np.sqrt(((xs - cx) / rx) ** 2 + ((ys - cy) / ry) ** 2)
+        t = np.clip((reach - r) / (reach - 1.0), 0.0, 1.0)
+        mask = np.maximum(mask, weight * t * t * (3 - 2 * t))
+    return mask, (x0, y0, x1, y1)
+
+
+class FaceRestorer:
+    _instances: dict[tuple[str, str], "FaceRestorer"] = {}
+    _create_lock = threading.Lock()
+
+    def __init__(self, model_dir: Path, device: str):
+        import torch
+
+        from .gfpgan_arch import GFPGANv1Clean
+
+        self.torch = torch
+        self.device = _device(device)
+        self.detector = FaceDetector.get(model_dir, device)
         self.gfpgan = GFPGANv1Clean()
         self.gfpgan.load_state_dict(_load_state(model_dir / GFPGAN_FILE), strict=True)
         self.gfpgan = self.gfpgan.eval().to(self.device)
@@ -411,14 +535,11 @@ class FaceRestorer:
         """5-point landmarks (5, 2) of each face big enough to restore, largest first."""
         import cv2
 
-        torch = self.torch
         h, w = frame.shape[:2]
         k = min(1.0, DETECT_MAX_SIDE / max(h, w))  # detection cost scales with pixels; faces we restore are big
         small = frame if k == 1.0 else cv2.resize(frame, (round(w * k), round(h * k)), interpolation=cv2.INTER_AREA)
-        with self._lock, torch.inference_mode():
-            dets = self.detector.detect_faces(np.ascontiguousarray(small[..., ::-1]), 0.97)  # facexlib expects BGR
         faces = []
-        for d in dets if dets is not None else []:
+        for d in self.detector.detect(small, 0.97):
             x1, y1, x2, y2 = np.asarray(d[:4]) / k
             if min(x2 - x1, y2 - y1) >= MIN_FACE_PX:
                 faces.append(((x2 - x1) * (y2 - y1), np.asarray(d[5:15], np.float32).reshape(5, 2) / k))
