@@ -332,19 +332,21 @@ def _clean(s: _Snapshot, job: CleanJob, progress: _Progress) -> _Stats:
         box = inpaint.Box(x0, y0, x1, y1)
         cov = sparkle.sparkle_coverage((box.h, box.w), star, x0, y0)
         rim = sparkle.seam(cov)
+        chroma_cov = sparkle.chroma_coverage(cov, star.chroma_blur)
         star_mask = np.where(cov > 0.01, 255, 0).astype(np.uint8)
 
         def mask_at(i: int) -> np.ndarray:
             return star_mask
 
         def clean(idx: int, crop: np.ndarray, m: np.ndarray) -> np.ndarray:
-            return sparkle.remove(crop, cov, star.alpha, rim)
+            return sparkle.remove(crop, cov, star.alpha, rim, star.chroma_alpha, chroma_cov)
 
         engine, warning = "Exact overlay removal (reverse alpha blending, no AI fill)", None
         p_encode = 0.0
         # edge-survival scoring would punish real texture under the star; use the fit's outline residual
         # (~1.0 = outline indistinguishable from the scene, MAX_RESIDUAL = the acceptance limit)
-        fixed_quality = round(100 * float(np.clip(1 - 0.5 * max(0.0, star.residual - 1) / (sparkle.MAX_RESIDUAL - 1), 0, 1)), 1)
+        limit = sparkle.max_residual(star)
+        fixed_quality = round(100 * float(np.clip(1 - 0.5 * max(0.0, star.residual - 1) / (limit - 1), 0, 1)), 1)
     else:
         base_mask = im.load_mask(out_dir / "mask.png")
         if base_mask is None or base_mask.shape != (H, W) or not base_mask.any():
